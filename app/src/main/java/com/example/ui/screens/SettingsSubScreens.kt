@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ExitToApp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -1345,6 +1346,12 @@ fun LoginActivityScreen(
 ) {
     val devices by viewModel.loginDevices.collectAsState()
 
+    BackHandler(onBack = onBack)
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshLoginDevices()
+    }
+
     Scaffold(
         topBar = { SubScreenTopBar("Login Activity", onBack) }
     ) { innerPadding ->
@@ -1356,39 +1363,93 @@ fun LoginActivityScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("Where You're Logged In", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+            Text(
+                "Where You're Logged In",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+            )
 
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                items(devices) { device ->
+                items(devices, key = { it.id }) { device ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
                             .padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.LocationOn, contentDescription = "Location", tint = MaterialTheme.colorScheme.primary)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PhoneAndroid,
+                                contentDescription = "Device",
+                                tint = if (device.isCurrentDevice) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                                }
+                            )
                             Spacer(modifier = Modifier.width(12.dp))
-                            Column {
-                                Text(device.deviceName, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                Text("${device.location} • ${device.timeAgo}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                            Column(modifier = Modifier.padding(end = 8.dp)) {
+                                Text(
+                                    text = device.deviceName,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                                Text(
+                                    text = listOf(device.location, device.timeAgo)
+                                        .filter { it.isNotBlank() }
+                                        .joinToString(" • "),
+                                    fontSize = 12.sp,
+                                    color = if (device.isCurrentDevice) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                                    }
+                                )
                             }
                         }
 
-                        if (!device.deviceName.contains("This Device")) {
-                            IconButton(
+                        if (!device.isCurrentDevice) {
+                            OutlinedButton(
                                 onClick = { viewModel.terminateSession(device.id, device.deviceName) },
-                                modifier = Modifier.testTag("terminate_session_${device.id}")
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("terminate_session_${device.id}")
                             ) {
-                                Icon(Icons.Default.ExitToApp, contentDescription = "Terminate Session", tint = MaterialTheme.colorScheme.error)
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Outlined.ExitToApp,
+                                    contentDescription = "Log out device",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Log Out", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
+                    }
+                }
+
+                if (devices.isNotEmpty() && devices.none { !it.isCurrentDevice }) {
+                    item {
+                        Text(
+                            text = "Only this device is currently logged in to your account.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                            modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                        )
                     }
                 }
             }

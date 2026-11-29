@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (hasPausedOnce) {
             hasPausedOnce = false
+            viewModel.verifyCurrentAccountWithServer()
             viewModel.refreshHomeFeed(showIndicator = false)
         }
     }

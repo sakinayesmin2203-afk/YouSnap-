@@ -200,6 +200,16 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     val accountRestrictionState: StateFlow<AccountRestrictionState> = _accountRestrictionState.asStateFlow()
     private var accountStatusListener: ListenerRegistration? = null
     private var listenedAccountUid: String? = null
+    private var accountDeletionPollingJob: kotlinx.coroutines.Job? = null
+    private val isVerifyingAccountWithServer = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var isAccountCreationInProgress: Boolean = false
+    @Volatile
+    private var isHandlingAccountDeletion: Boolean = false
+    @Volatile
+    private var isManualLogoutInProgress: Boolean = false
+    @Volatile
+    private var hadSignedInFirebaseUser: Boolean = false
     private var monetizationStatusListener: ListenerRegistration? = null
     private var monetizationRequestsListener: ListenerRegistration? = null
     private var listenedMonetizationUid: String? = null
@@ -214,10 +224,16 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     private val appLaunchTimestampMs = System.currentTimeMillis()
 
     val selectedReelForPreview = MutableStateFlow<ReelEntity?>(null)
-    val loginDevices = MutableStateFlow<List<LoginDeviceItem>>(listOf(
-        LoginDeviceItem("1", "Pixel 8 Pro (This Device)", "Guwahati, Assam", "Active now"),
-        LoginDeviceItem("2", "Chrome Browser on Windows", "Dispur, Assam", "2 days ago")
-    ))
+    val loginDevices = MutableStateFlow<List<LoginDeviceItem>>(emptyList())
+    private var loginSessionsListener: ListenerRegistration? = null
+    private var listenedSessionsUid: String? = null
+    @Volatile
+    private var sawMySessionRegistered: Boolean = false
+    @Volatile
+    private var isRegisteringDeviceSession: Boolean = false
+    @Volatile
+    private var isHandlingRemoteSessionRevocation: Boolean = false
+    private var pendingLogoutJob: kotlinx.coroutines.Job? = null
 
     val registeredEmailOrPhone = MutableStateFlow("")
     val registeredPassword = MutableStateFlow("")
@@ -279,13 +295,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         try { recalculateCreatorStats() } catch (e: Throwable) {}
         try { listenToAuthChanges() } catch (e: Throwable) {}
         try { loadSearchHistory() } catch (e: Throwable) {}
-        if (auth.currentUser != null) {
+        if (prefs.getBoolean("pending_logout_signout", false)) {
+            try { auth.signOut() } catch (_: Throwable) {}
+            prefs.edit().remove("pending_logout_signout").apply()
+            currentUser.value = null
+        } else if (auth.currentUser != null) {
             try { fetchAndSyncUserProfile() } catch (e: Throwable) {}
             try { startListeningToFeedAndContent() } catch (e: Throwable) {}
             try { refreshHomeFeed() } catch (e: Throwable) {}
             try { loadFollowingFromFirestore() } catch (e: Throwable) {}
             try { startListeningToNotifications() } catch (e: Throwable) {}
             try { startListeningToAccountStatus() } catch (e: Throwable) {}
+            try { registerCurrentDeviceSession(isFreshLogin = false) } catch (e: Throwable) {}
+            try { startListeningToLoginSessions() } catch (e: Throwable) {}
             try { startListeningToMonetizationStatus() } catch (e: Throwable) {}
             try { syncFcmToken() } catch (e: Throwable) {}
         }
@@ -295,6 +317,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         super.onCleared()
         stopListeningToNotifications()
         stopListeningToAccountStatus()
+        stopListeningToLoginSessions()
         stopListeningToMonetizationStatus()
         stopListeningToFeedAndContent()
         viralExpirationJob?.cancel()
@@ -627,18 +650,41 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
     private fun listenToAuthChanges() {
         try {
+            hadSignedInFirebaseUser = auth.currentUser != null
             auth.addAuthStateListener { firebaseAuth ->
-                currentUser.value = firebaseAuth.currentUser
+                val user = firebaseAuth.currentUser
+                currentUser.value = user
                 AdMobRevenueTracker.setFallbackViewerUid(activeUserUid())
-                if (firebaseAuth.currentUser != null) {
+                if (user != null) {
+                    if (prefs.getBoolean("pending_logout_signout", false)) {
+                        return@addAuthStateListener
+                    }
+                    hadSignedInFirebaseUser = true
                     fetchAndSyncUserProfile()
                     startListeningToFeedAndContent()
                     refreshHomeFeed(showIndicator = false)
                     loadFollowingFromFirestore()
                     startListeningToNotifications()
                     startListeningToAccountStatus()
+                    registerCurrentDeviceSession(uidOverride = user.uid, isFreshLogin = false)
+                    startListeningToLoginSessions()
                     startListeningToMonetizationStatus()
                     syncFcmToken()
+                } else if (hadSignedInFirebaseUser &&
+                    !isManualLogoutInProgress &&
+                    !isAccountCreationInProgress &&
+                    !isHandlingAccountDeletion
+                ) {
+                    hadSignedInFirebaseUser = false
+                    val screen = _currentScreen.value
+                    val isAuthenticatedUi = screen !is Screen.Splash &&
+                        screen !is Screen.Login &&
+                        screen !is Screen.SignUp &&
+                        screen !is Screen.ForgotPassword
+                    if (isAuthenticatedUi) {
+                        val staleUid = prefs.getString("active_user_uid", null)
+                        handleRemoteAccountDeleted(staleUid, "Your account has been deleted.")
+                    }
                 }
             }
         } catch (e: Throwable) {
@@ -843,12 +889,23 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
     fun proceedFromSplash() {
         try {
-            val hasSession = auth.currentUser != null || !prefs.getString("active_user_email", "").isNullOrBlank()
-            if (hasSession) {
+            if (prefs.getBoolean("pending_logout_signout", false)) {
+                try { auth.signOut() } catch (_: Throwable) {}
+                prefs.edit().remove("pending_logout_signout").remove("active_user_email").remove("active_user_uid").apply()
+                _profileState.value = ProfileEntity(name = "User", username = "user")
+                clearAndNavigateTo(Screen.Login)
+                return
+            }
+            val firebaseUser = auth.currentUser
+            if (firebaseUser != null) {
                 restoreCachedProfileImmediate()
                 startListeningToAccountStatus()
+                registerCurrentDeviceSession(uidOverride = firebaseUser.uid, isFreshLogin = false)
+                startListeningToLoginSessions()
                 clearAndNavigateTo(Screen.Home)
             } else {
+                prefs.edit().remove("active_user_email").remove("active_user_uid").apply()
+                _profileState.value = ProfileEntity(name = "User", username = "user")
                 clearAndNavigateTo(Screen.Login)
             }
         } catch (e: Throwable) {
@@ -883,38 +940,115 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun logout() {
+        performLogout(deleteOwnRemoteSession = true)
+    }
+
+    private fun performLogout(deleteOwnRemoteSession: Boolean) {
+        isManualLogoutInProgress = true
         try {
-            auth.signOut()
-        } catch (_: Throwable) {}
-        try {
-            val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
-                com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
-            ).requestEmail().build()
-            com.google.android.gms.auth.api.signin.GoogleSignIn.getClient(app, gso).signOut()
-        } catch (e: Throwable) {
-            android.util.Log.w("YouSnapViewModel", "GoogleSignIn signOut notice: ${e.message}")
+            val signingOutUser = auth.currentUser
+            val signingOutUid = signingOutUser?.uid ?: prefs.getString("active_user_uid", null)
+            val logoutStartedAtMs = System.currentTimeMillis()
+            val mySessionId = getOrCreateDeviceSessionId()
+
+            hadSignedInFirebaseUser = false
+            // Clear active session markers ONLY (keep per-email profiles and cached media intact!)
+            val editor = prefs.edit()
+                .remove("active_user_email")
+                .remove("active_user_uid")
+            if (!signingOutUid.isNullOrBlank()) {
+                editor.remove("session_login_ts_$signingOutUid")
+            }
+            if (deleteOwnRemoteSession && signingOutUser != null && !signingOutUid.isNullOrBlank()) {
+                editor.putBoolean("pending_logout_signout", true)
+            } else {
+                editor.remove("pending_logout_signout")
+            }
+            editor.apply()
+
+            stopListeningToNotifications()
+            stopListeningToAccountStatus()
+            stopListeningToLoginSessions()
+            stopListeningToMonetizationStatus()
+            stopListeningToFeedAndContent()
+            loginDevices.value = emptyList()
+            sessionLoggedAdViewMediaKeys.clear()
+            AdMobRevenueTracker.clearActiveMediaContext()
+            AdMobRevenueTracker.setFallbackViewerUid(null)
+            _accountRestrictionState.value = AccountRestrictionState()
+            notifications.value = emptyList()
+            unreadNotificationsCount.value = 0
+            otherUserIsFollowing.value = emptyMap()
+            currentUser.value = null
+            _profileState.value = ProfileEntity(name = "User", username = "user")
+            myFollowersCount.value = 0
+            myFollowingCount.value = 0
+            monetizationStatus.value = "Not Eligible"
+            profileVisitsCount.value = 0
+            recalculateCreatorStats()
+            clearAndNavigateTo(Screen.Login)
+
+            if (deleteOwnRemoteSession && signingOutUser != null && !signingOutUid.isNullOrBlank()) {
+                pendingLogoutJob?.cancel()
+                pendingLogoutJob = viewModelScope.launch(Dispatchers.IO) {
+                    try {
+                        withTimeoutOrNull(1_500L) {
+                            awaitTask(
+                                db.collection("users")
+                                    .document(signingOutUid)
+                                    .collection("sessions")
+                                    .document(mySessionId)
+                                    .delete()
+                            )
+                        }
+                    } catch (_: Throwable) {}
+                    withContext(Dispatchers.Main.immediate) {
+                        val activeUserAfterDelete = auth.currentUser
+                        val signedInRecently = (activeUserAfterDelete?.metadata?.lastSignInTimestamp ?: 0L) > logoutStartedAtMs
+                        val onAuthScreen = _currentScreen.value is Screen.Login ||
+                            _currentScreen.value is Screen.SignUp ||
+                            _currentScreen.value is Screen.ForgotPassword
+                        if (prefs.getBoolean("pending_logout_signout", false) &&
+                            onAuthScreen &&
+                            !isAccountCreationInProgress &&
+                            !signedInRecently
+                        ) {
+                            isManualLogoutInProgress = true
+                            try {
+                                try { auth.signOut() } catch (_: Throwable) {}
+                                try {
+                                    val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
+                                        com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
+                                    ).requestEmail().build()
+                                    com.google.android.gms.auth.api.signin.GoogleSignIn.getClient(app, gso).signOut()
+                                } catch (e: Throwable) {
+                                    android.util.Log.w("YouSnapViewModel", "GoogleSignIn signOut notice: ${e.message}")
+                                }
+                            } finally {
+                                prefs.edit().remove("pending_logout_signout").apply()
+                                isManualLogoutInProgress = false
+                            }
+                        } else {
+                            prefs.edit().remove("pending_logout_signout").apply()
+                        }
+                    }
+                }
+            } else {
+                try {
+                    auth.signOut()
+                } catch (_: Throwable) {}
+                try {
+                    val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
+                        com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
+                    ).requestEmail().build()
+                    com.google.android.gms.auth.api.signin.GoogleSignIn.getClient(app, gso).signOut()
+                } catch (e: Throwable) {
+                    android.util.Log.w("YouSnapViewModel", "GoogleSignIn signOut notice: ${e.message}")
+                }
+            }
+        } finally {
+            isManualLogoutInProgress = false
         }
-        // Clear active session markers ONLY (keep per-email profiles and cached media intact!)
-        prefs.edit().remove("active_user_email").remove("active_user_uid").apply()
-        stopListeningToNotifications()
-        stopListeningToAccountStatus()
-        stopListeningToMonetizationStatus()
-        stopListeningToFeedAndContent()
-        sessionLoggedAdViewMediaKeys.clear()
-        AdMobRevenueTracker.clearActiveMediaContext()
-        AdMobRevenueTracker.setFallbackViewerUid(null)
-        _accountRestrictionState.value = AccountRestrictionState()
-        notifications.value = emptyList()
-        unreadNotificationsCount.value = 0
-        otherUserIsFollowing.value = emptyMap()
-        currentUser.value = null
-        _profileState.value = ProfileEntity(name = "User", username = "user")
-        myFollowersCount.value = 0
-        myFollowingCount.value = 0
-        monetizationStatus.value = "Not Eligible"
-        profileVisitsCount.value = 0
-        recalculateCreatorStats()
-        clearAndNavigateTo(Screen.Login)
     }
 
     fun hasOpenedPostFromProfile(): Boolean = selectedHomePost.value != null
@@ -2116,6 +2250,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     }
                     if (snapshot == null) return@addSnapshotListener
                     val users = snapshot.documents.mapNotNull { doc ->
+                        val docStatus = doc.getString("status")?.trim().orEmpty()
+                        val isDeletedUser = doc.getBoolean("isDeleted") == true ||
+                            doc.getBoolean("deleted") == true ||
+                            docStatus.equals("Deleted", ignoreCase = true)
+                        if (isDeletedUser) return@mapNotNull null
                         val user = extractUserProfileFromDoc(doc)
                         updateUserMonetizationStatusCache(doc, user)
                         user
@@ -5285,8 +5424,263 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun getOrCreateDeviceSessionId(): String {
+        val existing = prefs.getString("device_session_id", null)?.trim().orEmpty()
+        if (existing.matches(Regex("^[a-zA-Z0-9_-]{8,128}$"))) {
+            return existing
+        }
+        val generated = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("device_session_id", generated).apply()
+        return generated
+    }
+
+    private fun getCurrentDeviceName(): String {
+        val manufacturer = android.os.Build.MANUFACTURER.orEmpty().trim()
+        val model = android.os.Build.MODEL.orEmpty().trim()
+        val prettyManufacturer = manufacturer.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase(java.util.Locale.getDefault()) else it.toString()
+        }
+        val raw = when {
+            model.isBlank() && prettyManufacturer.isNotBlank() -> "$prettyManufacturer Phone"
+            model.isBlank() -> "Android Phone"
+            prettyManufacturer.isNotBlank() && !model.startsWith(prettyManufacturer, ignoreCase = true) ->
+                "$prettyManufacturer $model"
+            else -> model
+        }
+        return raw.trim().take(120).ifBlank { "Android Phone" }
+    }
+
+    private fun getCurrentDeviceOsInfo(): String {
+        val release = android.os.Build.VERSION.RELEASE.orEmpty().trim()
+        return if (release.isNotBlank()) "Android $release".take(60) else "Android Mobile"
+    }
+
+    private fun formatDeviceSessionTimeAgo(timestampMs: Long): String {
+        if (timestampMs <= 0L) return "Recently"
+        val diffMs = (System.currentTimeMillis() - timestampMs).coerceAtLeast(0L)
+        val seconds = diffMs / 1000L
+        val minutes = seconds / 60L
+        val hours = minutes / 60L
+        val days = hours / 24L
+        return when {
+            seconds < 90L -> "Active now"
+            minutes < 60L -> "${minutes}m ago"
+            hours < 24L -> "${hours}h ago"
+            days < 7L -> "${days}d ago"
+            else -> "${days / 7L}w ago"
+        }
+    }
+
+    fun registerCurrentDeviceSession(uidOverride: String? = null, isFreshLogin: Boolean = false) {
+        val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() } ?: auth.currentUser?.uid ?: return
+        if (prefs.getBoolean("pending_logout_signout", false)) return
+        val sessionId = getOrCreateDeviceSessionId()
+        val deviceName = getCurrentDeviceName()
+        val osInfo = getCurrentDeviceOsInfo()
+        val now = System.currentTimeMillis()
+
+        if (isFreshLogin || prefs.getLong("session_login_ts_$uid", 0L) == 0L) {
+            prefs.edit().putLong("session_login_ts_$uid", now).apply()
+        }
+
+        if (loginDevices.value.none { it.id == sessionId }) {
+            val localItem = LoginDeviceItem(
+                id = sessionId,
+                deviceName = "$deviceName (This Device)",
+                location = osInfo,
+                timeAgo = "Active now",
+                isCurrentDevice = true,
+                lastActiveAt = now
+            )
+            loginDevices.value = listOf(localItem) + loginDevices.value.filterNot { it.id == sessionId }
+        }
+
+        isRegisteringDeviceSession = true
+        val payload = mapOf(
+            "deviceId" to sessionId,
+            "deviceName" to deviceName,
+            "osInfo" to osInfo,
+            "lastActiveAt" to now,
+            "revokedAt" to 0L,
+            "isActive" to true
+        )
+        db.collection("users")
+            .document(uid)
+            .collection("sessions")
+            .document(sessionId)
+            .set(payload, SetOptions.merge())
+            .addOnSuccessListener {
+                sawMySessionRegistered = true
+                isRegisteringDeviceSession = false
+            }
+            .addOnFailureListener { e ->
+                isRegisteringDeviceSession = false
+                android.util.Log.w("YouSnapViewModel", "Failed to register device session: ${e.message}")
+            }
+    }
+
+    fun startListeningToLoginSessions() {
+        val uid = auth.currentUser?.uid?.trim().orEmpty()
+        if (uid.isBlank() || prefs.getBoolean("pending_logout_signout", false)) return
+        if (listenedSessionsUid == uid && loginSessionsListener != null) return
+
+        stopListeningToLoginSessions()
+        listenedSessionsUid = uid
+        sawMySessionRegistered = false
+        val mySessionId = getOrCreateDeviceSessionId()
+        val localDeviceName = getCurrentDeviceName()
+        val localOsInfo = getCurrentDeviceOsInfo()
+
+        if (loginDevices.value.isEmpty()) {
+            loginDevices.value = listOf(
+                LoginDeviceItem(
+                    id = mySessionId,
+                    deviceName = "$localDeviceName (This Device)",
+                    location = localOsInfo,
+                    timeAgo = "Active now",
+                    isCurrentDevice = true,
+                    lastActiveAt = System.currentTimeMillis()
+                )
+            )
+        }
+
+        try {
+            loginSessionsListener = db.collection("users")
+                .document(uid)
+                .collection("sessions")
+                .addSnapshotListener(com.google.firebase.firestore.MetadataChanges.INCLUDE) { snapshot, error ->
+                    if (error != null) {
+                        android.util.Log.w("YouSnapViewModel", "Login sessions listener error: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snapshot == null) return@addSnapshotListener
+
+                    val myDoc = snapshot.documents.firstOrNull { it.id == mySessionId }
+                    val lastLoginTs = prefs.getLong("session_login_ts_$uid", 0L)
+                    if (myDoc != null && myDoc.exists()) {
+                        val isActive = myDoc.getBoolean("isActive") != false
+                        val revokedAt = myDoc.getLong("revokedAt") ?: 0L
+                        if (!isActive) {
+                            if (!isRegisteringDeviceSession && (revokedAt == 0L || revokedAt >= lastLoginTs)) {
+                                handleRemoteSessionRevoked(uid)
+                                return@addSnapshotListener
+                            }
+                        } else {
+                            sawMySessionRegistered = true
+                        }
+                    } else if (sawMySessionRegistered &&
+                        !snapshot.metadata.isFromCache &&
+                        !isRegisteringDeviceSession &&
+                        !isManualLogoutInProgress &&
+                        !isHandlingAccountDeletion
+                    ) {
+                        handleRemoteSessionRevoked(uid)
+                        return@addSnapshotListener
+                    }
+
+                    val activeItems = snapshot.documents.mapNotNull { doc ->
+                        val isActive = doc.getBoolean("isActive") != false
+                        if (!isActive) return@mapNotNull null
+                        val id = doc.getString("deviceId")?.takeIf { it.isNotBlank() } ?: doc.id
+                        val isCurrent = id == mySessionId
+                        val rawName = doc.getString("deviceName")?.trim().orEmpty()
+                            .ifBlank { if (isCurrent) localDeviceName else "Android Phone" }
+                        val osInfo = doc.getString("osInfo")?.trim().orEmpty()
+                            .ifBlank { if (isCurrent) localOsInfo else "Android Mobile" }
+                        val lastActiveAt = doc.getLong("lastActiveAt") ?: 0L
+                        LoginDeviceItem(
+                            id = id,
+                            deviceName = if (isCurrent) "$rawName (This Device)" else rawName,
+                            location = osInfo,
+                            timeAgo = if (isCurrent) "Active now" else formatDeviceSessionTimeAgo(lastActiveAt),
+                            isCurrentDevice = isCurrent,
+                            lastActiveAt = lastActiveAt
+                        )
+                    }.toMutableList()
+
+                    if (activeItems.none { it.isCurrentDevice }) {
+                        activeItems.add(
+                            0,
+                            LoginDeviceItem(
+                                id = mySessionId,
+                                deviceName = "$localDeviceName (This Device)",
+                                location = localOsInfo,
+                                timeAgo = "Active now",
+                                isCurrentDevice = true,
+                                lastActiveAt = System.currentTimeMillis()
+                            )
+                        )
+                    }
+
+                    loginDevices.value = activeItems.sortedWith(
+                        compareByDescending<LoginDeviceItem> { it.isCurrentDevice }
+                            .thenByDescending { it.lastActiveAt }
+                    )
+                }
+        } catch (t: Throwable) {
+            android.util.Log.w("YouSnapViewModel", "Could not attach login sessions listener: ${t.message}")
+        }
+    }
+
+    fun stopListeningToLoginSessions() {
+        loginSessionsListener?.remove()
+        loginSessionsListener = null
+        listenedSessionsUid = null
+        sawMySessionRegistered = false
+    }
+
+    fun refreshLoginDevices() {
+        val uid = auth.currentUser?.uid ?: return
+        registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = false)
+        startListeningToLoginSessions()
+    }
+
+    private fun handleRemoteSessionRevoked(uid: String) {
+        if (isManualLogoutInProgress || isHandlingAccountDeletion || isAccountCreationInProgress || isHandlingRemoteSessionRevocation) {
+            return
+        }
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (isManualLogoutInProgress || isHandlingAccountDeletion || isAccountCreationInProgress || isHandlingRemoteSessionRevocation) {
+                return@launch
+            }
+            isHandlingRemoteSessionRevocation = true
+            try {
+                prefs.edit().remove("session_login_ts_$uid").apply()
+                performLogout(deleteOwnRemoteSession = false)
+                Toast.makeText(app, "You have been logged out from another device.", Toast.LENGTH_LONG).show()
+            } finally {
+                isHandlingRemoteSessionRevocation = false
+            }
+        }
+    }
+
     fun terminateSession(id: String, deviceName: String) {
-        loginDevices.value = loginDevices.value.filter { it.id != id }
+        val mySessionId = getOrCreateDeviceSessionId()
+        if (id == mySessionId) return
+        val uid = auth.currentUser?.uid
+        val previousDevices = loginDevices.value
+        loginDevices.value = previousDevices.filter { it.id != id }
+
+        if (uid.isNullOrBlank()) return
+        val cleanName = deviceName.removeSuffix(" (This Device)").trim().ifBlank { "Android Phone" }.take(120)
+        val revokePayload = mapOf(
+            "deviceId" to id,
+            "deviceName" to cleanName,
+            "isActive" to false,
+            "revokedAt" to System.currentTimeMillis()
+        )
+        db.collection("users")
+            .document(uid)
+            .collection("sessions")
+            .document(id)
+            .set(revokePayload, SetOptions.merge())
+            .addOnSuccessListener {
+                Toast.makeText(app, "Logged out $cleanName", Toast.LENGTH_SHORT).show()
+            }
+            .addOnFailureListener { e ->
+                loginDevices.value = previousDevices
+                Toast.makeText(app, "Failed to log out $cleanName: ${e.localizedMessage ?: "Try again"}", Toast.LENGTH_SHORT).show()
+            }
     }
 
     fun recordStoryView(username: String) {
@@ -5606,6 +6000,165 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         accountStatusListener?.remove()
         accountStatusListener = null
         listenedAccountUid = null
+        accountDeletionPollingJob?.cancel()
+        accountDeletionPollingJob = null
+    }
+
+    private fun handleRemoteAccountDeleted(uid: String?, message: String = "Your account has been deleted.") {
+        if (isAccountCreationInProgress || isHandlingAccountDeletion) return
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (isAccountCreationInProgress || isHandlingAccountDeletion) return@launch
+            isHandlingAccountDeletion = true
+            try {
+                val targetUid = uid?.takeIf { it.isNotBlank() }
+                    ?: auth.currentUser?.uid
+                    ?: prefs.getString("active_user_uid", null)
+                    ?: ""
+                val targetEmail = _profileState.value.email
+                    .ifBlank { auth.currentUser?.email ?: prefs.getString("active_user_email", "").orEmpty() }
+                    .trim()
+                    .lowercase()
+                val targetUsername = _profileState.value.username.trim()
+
+                val editor = prefs.edit()
+                    .remove("active_user_email")
+                    .remove("active_user_uid")
+                if (targetUid.isNotBlank()) {
+                    val sanitizedUid = targetUid.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                    editor.remove(uidPrefsKey(targetUid))
+                    editor.remove("last_account_status_$targetUid")
+                    editor.remove("appeal_submitted_$targetUid")
+                    editor.remove("profile_visits_$sanitizedUid")
+                }
+                if (targetEmail.isNotBlank()) {
+                    editor.remove(emailPrefsKey(targetEmail))
+                }
+                editor.apply()
+
+                if (targetUid.isNotBlank() || targetUsername.isNotBlank() || targetEmail.isNotBlank()) {
+                    allUsers.value = allUsers.value.filterNot { user ->
+                        (targetEmail.isNotBlank() && user.email.equals(targetEmail, ignoreCase = true)) ||
+                            (targetUsername.isNotBlank() && user.username.equals(targetUsername, ignoreCase = true))
+                    }
+                    if (targetUid.isNotBlank()) {
+                        personalPhotosState.value = personalPhotosState.value.filterNot { it.creatorUid == targetUid }
+                        _reelsState.value = _reelsState.value.filterNot { it.creatorUid == targetUid }
+                        cachedRemoteReels = cachedRemoteReels.filterNot { it.creatorUid == targetUid }
+                        cachedRemoteVideos = cachedRemoteVideos.filterNot { it.creatorUid == targetUid }
+                        allStories.value = allStories.value.filterNot { story ->
+                            (targetUsername.isNotBlank() && story.ownerUsername.equals(targetUsername, ignoreCase = true)) ||
+                                storyCreatorUidByDocId[story.firestoreDocId] == targetUid
+                        }
+                        savePersonalPhotosToPrefs()
+                        saveReelsToPrefs()
+                        saveStoriesToPrefs()
+                    }
+                }
+
+                logout()
+                Toast.makeText(app, message, Toast.LENGTH_LONG).show()
+            } finally {
+                isHandlingAccountDeletion = false
+            }
+        }
+    }
+
+    fun verifyCurrentAccountWithServer() {
+        if (isAccountCreationInProgress || isHandlingAccountDeletion || isManualLogoutInProgress) return
+        val screen = _currentScreen.value
+        if (screen is Screen.Login || screen is Screen.SignUp || screen is Screen.ForgotPassword) return
+        if (!isVerifyingAccountWithServer.compareAndSet(false, true)) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (isAccountCreationInProgress || isHandlingAccountDeletion || isManualLogoutInProgress) return@launch
+                val user = auth.currentUser
+                if (user == null) {
+                    val staleUid = prefs.getString("active_user_uid", null)
+                    val staleEmail = prefs.getString("active_user_email", null)
+                    if (!staleUid.isNullOrBlank() || !staleEmail.isNullOrBlank()) {
+                        handleRemoteAccountDeleted(staleUid, "Your account has been deleted.")
+                    }
+                    return@launch
+                }
+
+                val uid = user.uid
+
+                // 1. Verify against Firebase Authentication server (catches deletions in Firebase Auth Console)
+                try {
+                    withTimeoutOrNull(10_000L) {
+                        awaitTask(user.reload())
+                    }
+                } catch (e: com.google.firebase.auth.FirebaseAuthInvalidUserException) {
+                    android.util.Log.w("YouSnapViewModel", "Firebase Auth account deleted/disabled (${e.errorCode}): ${e.message}")
+                    handleRemoteAccountDeleted(uid, "Your account has been deleted.")
+                    return@launch
+                } catch (e: Exception) {
+                    val msg = e.message.orEmpty()
+                    if (msg.contains("ERROR_USER_NOT_FOUND", ignoreCase = true) ||
+                        msg.contains("USER_NOT_FOUND", ignoreCase = true) ||
+                        msg.contains("no user record", ignoreCase = true) ||
+                        msg.contains("USER_DISABLED", ignoreCase = true) ||
+                        msg.contains("has been disabled", ignoreCase = true)
+                    ) {
+                        android.util.Log.w("YouSnapViewModel", "Firebase Auth user missing on server: $msg")
+                        handleRemoteAccountDeleted(uid, "Your account has been deleted.")
+                        return@launch
+                    }
+                }
+
+                if (auth.currentUser == null) {
+                    handleRemoteAccountDeleted(uid, "Your account has been deleted.")
+                    return@launch
+                }
+
+                // 2. Verify against Cloud Firestore server (catches deletions from Admin Panel / Firestore)
+                try {
+                    val serverDoc = withTimeoutOrNull(8_000L) {
+                        awaitTask(db.collection("users").document(uid).get(Source.SERVER))
+                    }
+                    if (serverDoc != null && !isAccountCreationInProgress) {
+                        val docStatus = serverDoc.getString("status")?.trim().orEmpty()
+                        val isDeletedFlag = serverDoc.getBoolean("isDeleted") == true ||
+                            serverDoc.getBoolean("deleted") == true ||
+                            docStatus.equals("Deleted", ignoreCase = true)
+                        if (!serverDoc.exists() || isDeletedFlag) {
+                            android.util.Log.w("YouSnapViewModel", "Firestore users/$uid missing or marked deleted")
+                            handleRemoteAccountDeleted(uid, "Your account has been deleted.")
+                            return@launch
+                        }
+                    }
+
+                    // 3. Verify this device's login session was not remotely logged out while backgrounded
+                    val mySessionId = getOrCreateDeviceSessionId()
+                    val sessionDoc = withTimeoutOrNull(6_000L) {
+                        awaitTask(
+                            db.collection("users")
+                                .document(uid)
+                                .collection("sessions")
+                                .document(mySessionId)
+                                .get(Source.SERVER)
+                        )
+                    }
+                    if (sessionDoc != null && sessionDoc.exists()) {
+                        val isActive = sessionDoc.getBoolean("isActive") != false
+                        val revokedAt = sessionDoc.getLong("revokedAt") ?: 0L
+                        val lastLoginTs = prefs.getLong("session_login_ts_$uid", 0L)
+                        if (!isActive && !isRegisteringDeviceSession && (revokedAt == 0L || revokedAt >= lastLoginTs)) {
+                            handleRemoteSessionRevoked(uid)
+                            return@launch
+                        }
+                    }
+                } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+                    if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED) {
+                        handleRemoteAccountDeleted(uid, "Your account session is no longer valid.")
+                        return@launch
+                    }
+                } catch (_: Exception) {}
+            } finally {
+                isVerifyingAccountWithServer.set(false)
+            }
+        }
     }
 
     fun startListeningToAccountStatus() {
@@ -5615,17 +6168,38 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
         stopListeningToAccountStatus()
         listenedAccountUid = uid
+        var sawExistingDocForUid = false
         try {
             accountStatusListener = db.collection("users")
                 .document(uid)
-                .addSnapshotListener { doc, error ->
+                .addSnapshotListener(com.google.firebase.firestore.MetadataChanges.INCLUDE) { doc, error ->
                     if (error != null) {
                         android.util.Log.w("YouSnapViewModel", "Account status listener error: ${error.message}")
+                        if (error.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED) {
+                            verifyCurrentAccountWithServer()
+                        }
                         return@addSnapshotListener
                     }
-                    if (doc == null || !doc.exists()) return@addSnapshotListener
+                    if (doc == null || !doc.exists()) {
+                        val confirmedDeletedFromServer = doc != null && !doc.metadata.isFromCache
+                        if ((sawExistingDocForUid || confirmedDeletedFromServer) && !isAccountCreationInProgress) {
+                            android.util.Log.w("YouSnapViewModel", "users/$uid deleted in Firestore; logging out to Login")
+                            handleRemoteAccountDeleted(uid, "Your account has been deleted.")
+                        }
+                        return@addSnapshotListener
+                    }
 
+                    sawExistingDocForUid = true
                     val status = doc.getString("status")?.trim().orEmpty()
+                    val isDeletedFlag = doc.getBoolean("isDeleted") == true ||
+                        doc.getBoolean("deleted") == true ||
+                        status.equals("Deleted", ignoreCase = true)
+                    if (isDeletedFlag) {
+                        android.util.Log.w("YouSnapViewModel", "users/$uid marked deleted; logging out to Login")
+                        handleRemoteAccountDeleted(uid, "Your account has been deleted.")
+                        return@addSnapshotListener
+                    }
+
                     val isSuspendedFlag = doc.getBoolean("isSuspended") == true
                     val isBannedFlag = doc.getBoolean("isBanned") == true
                     val isRestrictedFlag = doc.getBoolean("isRestricted") == true
@@ -5676,6 +6250,17 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
         } catch (t: Throwable) {
             android.util.Log.w("YouSnapViewModel", "Could not attach account status listener: ${t.message}")
+        }
+
+        // Immediately verify against Firebase Auth & Firestore server, and keep polling periodically
+        // so Firebase Auth Console deletions (which don't always emit Firestore snapshots) are caught fast.
+        verifyCurrentAccountWithServer()
+        accountDeletionPollingJob = viewModelScope.launch {
+            while (true) {
+                delay(20_000L)
+                if (activeUserUid().isNullOrBlank()) break
+                verifyCurrentAccountWithServer()
+            }
         }
     }
 
@@ -6020,6 +6605,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             .replace(Regex("[^a-z0-9_]"), "")
             .ifEmpty { "user" }
 
+        isAccountCreationInProgress = true
+
         fun completeSignIn(uid: String) {
             val googleAuthPhotoUrl = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
                 photoURL = auth.currentUser?.photoUrl?.toString(),
@@ -6050,6 +6637,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     if (!doc.exists()) {
                         userDocRef.set(buildUserDocMap(initialProfile, uid), SetOptions.merge())
                             .addOnSuccessListener {
+                                isAccountCreationInProgress = false
+                                prefs.edit().remove("pending_logout_signout").apply()
                                 _profileState.value = initialProfile
                                 myFollowersCount.value = initialProfile.followersCount
                                 myFollowingCount.value = initialProfile.followingCount
@@ -6060,12 +6649,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 loadFollowingFromFirestore()
                                 startListeningToNotifications()
                                 startListeningToAccountStatus()
+                                registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
+                                startListeningToLoginSessions()
                                 startListeningToMonetizationStatus()
                                 syncFcmToken()
                                 refreshHomeFeed()
                                 onSuccess()
                             }
                             .addOnFailureListener { writeErr ->
+                                isAccountCreationInProgress = false
                                 android.util.Log.e("YouSnapViewModel", "Google Sign-In create user doc failed: ${writeErr.message}", writeErr)
                                 onError("Failed to save your Google profile to Firestore: ${writeErr.localizedMessage ?: "Please try again."}")
                             }
@@ -6119,6 +6711,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         }
 
                         val finishLoginState = {
+                            isAccountCreationInProgress = false
+                            prefs.edit().remove("pending_logout_signout").apply()
                             _profileState.value = resolvedProfile
                             myFollowersCount.value = resolvedProfile.followersCount
                             myFollowingCount.value = resolvedProfile.followingCount
@@ -6129,6 +6723,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             loadFollowingFromFirestore()
                             startListeningToNotifications()
                             startListeningToAccountStatus()
+                            registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
+                            startListeningToLoginSessions()
                             startListeningToMonetizationStatus()
                             syncFcmToken()
                             refreshHomeFeed()
@@ -6139,6 +6735,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             userDocRef.set(pendingSyncMap, SetOptions.merge())
                                 .addOnSuccessListener { finishLoginState() }
                                 .addOnFailureListener { syncErr ->
+                                    isAccountCreationInProgress = false
                                     android.util.Log.e("YouSnapViewModel", "Google Sign-In avatar Firestore sync failed: ${syncErr.message}", syncErr)
                                     onError("Failed to update your Google profile photo in Firestore: ${syncErr.localizedMessage ?: "Please try again."}")
                                 }
@@ -6147,10 +6744,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                 }.addOnFailureListener { getErr ->
+                    isAccountCreationInProgress = false
                     android.util.Log.e("YouSnapViewModel", "Google Sign-In Firestore fetch failed: ${getErr.message}", getErr)
                     onError("Failed to connect to Firestore: ${getErr.localizedMessage ?: "Please check your internet connection and try again."}")
                 }
             } catch (e: Throwable) {
+                isAccountCreationInProgress = false
                 android.util.Log.e("YouSnapViewModel", "Google Sign-In unexpected error: ${e.message}", e)
                 onError("Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}")
             }
@@ -6162,6 +6761,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 auth.signInWithCredential(credential).addOnSuccessListener { result ->
                     val uid = result.user?.uid ?: auth.currentUser?.uid
                     if (uid.isNullOrBlank()) {
+                        isAccountCreationInProgress = false
                         onError("Could not obtain your Firebase account ID. Please try again.")
                     } else {
                         completeSignIn(uid)
@@ -6173,10 +6773,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     if (!existingUid.isNullOrBlank()) {
                         completeSignIn(existingUid)
                     } else {
+                        isAccountCreationInProgress = false
                         onError("Firebase Google authentication failed: ${authErr.localizedMessage ?: "Please try again."}")
                     }
                 }
             } catch (e: Throwable) {
+                isAccountCreationInProgress = false
                 onError("Firebase Google authentication error: ${e.localizedMessage ?: "Please try again."}")
             }
         } else {
@@ -6186,6 +6788,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             if (!existingUid.isNullOrBlank()) {
                 completeSignIn(existingUid)
             } else {
+                isAccountCreationInProgress = false
                 onError("Google Sign-In token is missing. Please try signing in again.")
             }
         }
@@ -6206,6 +6809,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             .ifEmpty { "user" }
 
         viewModelScope.launch {
+            isAccountCreationInProgress = true
             try {
                 val existingCurrent = auth.currentUser
                 val firebaseUser = if (existingCurrent != null &&
@@ -6263,11 +6867,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
                 _profileState.value = profile
                 saveProfileToPrefs(profile, uid)
+                prefs.edit().remove("pending_logout_signout").apply()
                 loadProfileVisitsFromPrefs()
                 recalculateCreatorStats()
                 loadFollowingFromFirestore()
                 startListeningToNotifications()
                 startListeningToAccountStatus()
+                registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
+                startListeningToLoginSessions()
                 startListeningToMonetizationStatus()
                 syncFcmToken()
                 refreshHomeFeed()
@@ -6275,6 +6882,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             } catch (e: Exception) {
                 android.util.Log.e("YouSnapViewModel", "signUpWithFirebase failed: ${e.message}", e)
                 onError(e.localizedMessage ?: "Sign up failed. Please try again.")
+            } finally {
+                isAccountCreationInProgress = false
             }
         }
     }
@@ -6297,12 +6906,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 _profileState.value = fallback
                 saveProfileToPrefs(fallback, uid)
             }
+            prefs.edit().remove("pending_logout_signout").apply()
             loadProfileVisitsFromPrefs()
             recalculateCreatorStats()
             fetchAndSyncUserProfile()
             loadFollowingFromFirestore()
             startListeningToNotifications()
             startListeningToAccountStatus()
+            registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
+            startListeningToLoginSessions()
             syncFcmToken()
             refreshHomeFeed()
             onSuccess()
@@ -6679,7 +7291,9 @@ data class LoginDeviceItem(
     val id: String = "",
     val deviceName: String = "",
     val location: String = "",
-    val timeAgo: String = ""
+    val timeAgo: String = "",
+    val isCurrentDevice: Boolean = false,
+    val lastActiveAt: Long = 0L
 )
 
 data class AccountRestrictionState(

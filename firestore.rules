@@ -248,6 +248,19 @@ service cloud.firestore {
       );
 
       allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Active device login sessions (strictly private to account owner)
+      match /sessions/{sessionId} {
+        allow get, list: if isOwner(userId) && isValidId(userId);
+        allow create, update: if isOwner(userId) && isValidId(userId) && isValidId(sessionId)
+          && incoming().deviceId == sessionId
+          && incoming().deviceName is string && incoming().deviceName.size() >= 1 && incoming().deviceName.size() <= 120
+          && (!('osInfo' in incoming()) || (incoming().osInfo is string && incoming().osInfo.size() <= 60))
+          && (!('lastActiveAt' in incoming()) || incoming().lastActiveAt is int)
+          && (!('revokedAt' in incoming()) || incoming().revokedAt is int)
+          && (!('isActive' in incoming()) || incoming().isActive is bool);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionId);
+      }
     }
 
     // 2. Posts collection

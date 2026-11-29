@@ -307,3 +307,27 @@ test("User can create and update photoURL, profilePic, and avatar on own users/{
     })
   );
 });
+
+test("Account owner can register, read, revoke, and delete own device login sessions while others cannot", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const sessionRefAlice = aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc("device-uuid-1");
+  const sessionRefBob = bobDb.collection("users").doc(ALICE_UID).collection("sessions").doc("device-uuid-1");
+
+  await assertSucceeds(
+    sessionRefAlice.set({
+      deviceId: "device-uuid-1",
+      deviceName: "Samsung SM-S918B",
+      osInfo: "Android 14",
+      lastActiveAt: Date.now(),
+      revokedAt: 0,
+      isActive: true,
+    })
+  );
+
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("sessions").get());
+  await assertSucceeds(sessionRefAlice.set({ isActive: false, revokedAt: Date.now() }, { merge: true }));
+  await assertFails(sessionRefBob.get());
+  await assertFails(sessionRefBob.delete());
+  await assertSucceeds(sessionRefAlice.delete());
+});
