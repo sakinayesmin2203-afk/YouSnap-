@@ -1057,24 +1057,28 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun buildUserDocMap(profile: ProfileEntity, uid: String): Map<String, Any> {
+        val safeName = profile.name.trim().take(80)
+        val safeUsername = profile.username.trim().ifBlank { "user" }.take(50)
         val link = DeepLinkHelper.buildProfileUrl(uid)
         profileLinkByUid[uid] = link
-        if (profile.username.isNotBlank()) {
-            userUidByUsername[profile.username.trim().lowercase()] = uid
-            usernameByUid[uid] = profile.username.trim()
+        if (safeUsername.isNotBlank()) {
+            userUidByUsername[safeUsername.lowercase()] = uid
+            usernameByUid[uid] = safeUsername
         }
         val remotePhoto = ProfilePhotoUtils.normalizeRemotePhotoUrl(profile.profilePic)
         return mapOf(
             "id" to profile.id,
-            "name" to profile.name,
-            "username" to profile.username,
-            "bio" to profile.bio,
+            "uid" to uid,
+            "userId" to uid,
+            "name" to safeName,
+            "username" to safeUsername,
+            "bio" to profile.bio.take(300),
             "photoURL" to remotePhoto,
             "profilePic" to remotePhoto,
             "avatar" to remotePhoto,
-            "category" to profile.category,
-            "hiddenStoryFrom" to profile.hiddenStoryFrom,
-            "email" to profile.email,
+            "category" to profile.category.take(80),
+            "hiddenStoryFrom" to profile.hiddenStoryFrom.take(5000),
+            "email" to profile.email.take(254),
             "isPinEnabled" to profile.isPinEnabled,
             "appPin" to profile.appPin,
             "followersCount" to profile.followersCount,
@@ -6604,7 +6608,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val defaultUsername = normalizedEmail.substringBefore("@").lowercase()
             .replace(Regex("[^a-z0-9_]"), "")
             .ifEmpty { "user" }
+            .take(50)
 
+        pendingLogoutJob?.cancel()
+        prefs.edit().remove("pending_logout_signout").apply()
         isAccountCreationInProgress = true
 
         fun completeSignIn(uid: String) {
@@ -6802,14 +6809,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val cleanName = name.trim()
+        val cleanName = name.trim().take(80)
         val normalizedEmail = email.trim().lowercase()
         val defaultUsername = normalizedEmail.substringBefore("@").lowercase()
             .replace(Regex("[^a-z0-9_]"), "")
             .ifEmpty { "user" }
+            .take(50)
+
+        pendingLogoutJob?.cancel()
+        prefs.edit().remove("pending_logout_signout").apply()
 
         viewModelScope.launch {
             isAccountCreationInProgress = true
+            var didSignInDuringSignup = false
             try {
                 val existingCurrent = auth.currentUser
                 val firebaseUser = if (existingCurrent != null &&
@@ -6817,11 +6829,42 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 ) {
                     existingCurrent
                 } else {
-                    val authResult = awaitTask(auth.createUserWithEmailAndPassword(normalizedEmail, pass))
-                    authResult.user ?: throw Exception("Account creation succeeded, but user session was unavailable.")
+                    try {
+                        val authResult = awaitTask(auth.createUserWithEmailAndPassword(normalizedEmail, pass))
+                        didSignInDuringSignup = true
+                        authResult.user ?: throw Exception("Account creation succeeded, but user session was unavailable.")
+                    } catch (collision: com.google.firebase.auth.FirebaseAuthUserCollisionException) {
+                        val signInResult = try {
+                            awaitTask(auth.signInWithEmailAndPassword(normalizedEmail, pass))
+                        } catch (_: Exception) {
+                            throw Exception("An account with this email already exists. Please log in instead.")
+                        }
+                        val recoveredUser = signInResult.user
+                            ?: throw Exception("An account with this email already exists. Please log in instead.")
+                        didSignInDuringSignup = true
+                        val existingProfileDoc = try {
+                            withContext(Dispatchers.IO) {
+                                withTimeoutOrNull(10_000L) {
+                                    awaitTask(db.collection("users").document(recoveredUser.uid).get(Source.SERVER))
+                                }
+                            }
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (existingProfileDoc != null && existingProfileDoc.exists()) {
+                            try { auth.signOut() } catch (_: Throwable) {}
+                            throw Exception("An account with this email already exists. Please log in instead.")
+                        }
+                        recoveredUser
+                    }
                 }
 
                 val uid = firebaseUser.uid
+                // Ensure the freshly created/recovered Firebase Auth ID token is ready for Firestore rules evaluation.
+                try {
+                    awaitTask(firebaseUser.getIdToken(true))
+                } catch (_: Exception) {}
+
                 val uploadedPhotoUrl = if (profilePhotoUri != null) {
                     val uploadResult = uploadProfileImageToFirebaseStorage(uid, profilePhotoUri.toString())
                     if (uploadResult.isFailure) {
@@ -6852,17 +6895,22 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     profilePic = uploadedPhotoUrl
                 )
 
-                withContext(Dispatchers.IO) {
-                    val saved = withTimeoutOrNull(25_000L) {
-                        awaitTask(
-                            db.collection("users").document(uid)
-                                .set(buildUserDocMap(profile, uid), SetOptions.merge())
-                        )
-                        true
-                    } ?: false
-                    if (!saved) {
-                        throw Exception("Timed out while saving your profile to Firestore. Please try again.")
+                try {
+                    withContext(Dispatchers.IO) {
+                        val saved = withTimeoutOrNull(25_000L) {
+                            awaitTask(
+                                db.collection("users").document(uid)
+                                    .set(buildUserDocMap(profile, uid), SetOptions.merge())
+                            )
+                            true
+                        } ?: false
+                        if (!saved) {
+                            throw Exception("Timed out while saving your profile to Firestore. Please try again.")
+                        }
                     }
+                } catch (writeErr: Exception) {
+                    try { auth.signOut() } catch (_: Throwable) {}
+                    throw writeErr
                 }
 
                 _profileState.value = profile
@@ -6879,6 +6927,13 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 syncFcmToken()
                 refreshHomeFeed()
                 onSuccess()
+            } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+                android.util.Log.e("YouSnapViewModel", "signUpWithFirebase Firestore error (${e.code}): ${e.message}", e)
+                if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    onError("PERMISSION_DENIED: Missing or insufficient permissions while saving your profile in Firestore. Please ensure the latest Firestore Rules are published in Firebase Console.")
+                } else {
+                    onError(e.localizedMessage ?: "Sign up failed. Please try again.")
+                }
             } catch (e: Exception) {
                 android.util.Log.e("YouSnapViewModel", "signUpWithFirebase failed: ${e.message}", e)
                 onError(e.localizedMessage ?: "Sign up failed. Please try again.")
@@ -6890,6 +6945,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
     fun loginWithFirebase(email: String, pass: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
         val normalizedEmail = email.trim().lowercase()
+        pendingLogoutJob?.cancel()
+        prefs.edit().remove("pending_logout_signout").apply()
         auth.signInWithEmailAndPassword(normalizedEmail, pass).addOnSuccessListener { result ->
             val uid = result.user?.uid
             val cached = loadProfileFromPrefs(uid, normalizedEmail)
@@ -6900,7 +6957,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 val fallback = ProfileEntity(
                     id = uid.hashCode(),
                     name = normalizedEmail.substringBefore("@"),
-                    username = normalizedEmail.substringBefore("@").lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" },
+                    username = normalizedEmail.substringBefore("@").lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(50),
                     email = normalizedEmail
                 )
                 _profileState.value = fallback

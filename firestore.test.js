@@ -308,6 +308,45 @@ test("User can create and update photoURL, profilePic, and avatar on own users/{
   );
 });
 
+test("Email/password signup user can create own users/{uid} document with full buildUserDocMap payload", async () => {
+  const signupUid = "ruhul_uid_789";
+  const signupDb = testEnv.authenticatedContext(signupUid, {
+    email: "ruhulamin57578@gmail.com",
+    email_verified: false,
+    firebase: { sign_in_provider: "password" },
+  }).firestore();
+
+  await assertSucceeds(
+    signupDb.collection("users").doc(signupUid).set(
+      {
+        id: 123456789,
+        uid: signupUid,
+        userId: signupUid,
+        name: "Ruhul Amin",
+        username: "ruhulamin57578",
+        bio: "",
+        photoURL: "",
+        profilePic: "",
+        avatar: "",
+        category: "Digital Creator",
+        hiddenStoryFrom: "",
+        email: "ruhulamin57578@gmail.com",
+        isPinEnabled: false,
+        appPin: "",
+        followersCount: 0,
+        followingCount: 0,
+        postCount: 0,
+        videoViewsCount: 0,
+        photoUploadsCount: 0,
+        storiesUploadedCount: 0,
+        monetizationStatus: "Not Eligible",
+        profileLink: "https://yousnap-app.web.app/u/" + signupUid,
+      },
+      { merge: true }
+    )
+  );
+});
+
 test("Account owner can register, read, revoke, and delete own device login sessions while others cannot", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
