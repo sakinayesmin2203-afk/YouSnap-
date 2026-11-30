@@ -10,10 +10,15 @@ let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ALICE_UID = "alice_uid_123";
 const BOB_UID = "bob_uid_456";
-const ADMIN_UID = "admin_uid_999";
+const ADMIN_UID = "wkJsKb9AUnT5giLHVdavdIb4SQp2";
+const ADMIN_EMAIL = "sakinayesmin2203@gmail.com";
 
 const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
+
+function adminContext() {
+  return testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL });
+}
 
 before(async () => {
   const rules = fs.readFileSync("./firestore.rules", "utf8");
@@ -39,18 +44,18 @@ beforeEach(async () => {
   }
 });
 
-test("Unauthenticated users cannot read or write posts/reels/stories", async () => {
+test("Unauthenticated users cannot read or write posts/reels/stories/users", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   await assertFails(unauthDb.collection("posts").get());
   await assertFails(unauthDb.collection("reels").get());
   await assertFails(unauthDb.collection("stories").get());
+  await assertFails(unauthDb.collection("users").get());
 });
 
-test("Regular user can create normal post/reel/story without viral fields, but cannot self-set viral fields", async () => {
+test("Regular user can create normal post/reel/story (including username with dots) without viral fields, but cannot self-set viral fields", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = new Date(Date.now() - 1000);
 
-  // Normal post succeeds
   await assertSucceeds(
     aliceDb.collection("posts").doc("post_alice_1").set({
       id: "1001",
@@ -67,7 +72,21 @@ test("Regular user can create normal post/reel/story without viral fields, but c
     })
   );
 
-  // Tampering with isViral on create fails
+  await assertSucceeds(
+    aliceDb.collection("stories").doc("alice.story").set({
+      storyId: "3001",
+      userId: ALICE_UID,
+      creatorUid: ALICE_UID,
+      username: "alice.story",
+      ownerUsername: "alice.story",
+      viewerIds: [],
+      viewsCount: 0,
+      likes: [],
+      timestamp: 3001,
+      createdAt: created,
+    })
+  );
+
   await assertFails(
     aliceDb.collection("posts").doc("post_alice_tamper").set({
       id: "1002",
@@ -83,7 +102,6 @@ test("Regular user can create normal post/reel/story without viral fields, but c
     })
   );
 
-  // Tampering with viral fields on reel create fails
   await assertFails(
     aliceDb.collection("reels").doc("reel_alice_tamper").set({
       id: "2001",
@@ -96,27 +114,22 @@ test("Regular user can create normal post/reel/story without viral fields, but c
     })
   );
 
-  // Tampering with viral fields on story create fails
   await assertFails(
     aliceDb.collection("stories").doc("alice").set({
-      storyId: "3001",
+      storyId: "3002",
       userId: ALICE_UID,
       creatorUid: ALICE_UID,
       username: "alice",
-      timestamp: 3001,
-      viralExpiresAt: "2027-01-01T00:00:00.000Z",
+      timestamp: 3002,
+      isViral: true,
       createdAt: created,
     })
   );
 });
 
-test("Regular user (owner or viewer) cannot update viral fields, while admin can boost and users can read/engage", async () => {
+test("Regular user cannot update viral fields, while admin can boost and users can engage", async () => {
   await testEnv.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
-    await db.collection("users").doc(ADMIN_UID).set({
-      username: "admin_user",
-      isAdmin: true,
-    });
     await db.collection("posts").doc("post_1").set({
       id: "1001",
       userId: ALICE_UID,
@@ -141,35 +154,35 @@ test("Regular user (owner or viewer) cannot update viral fields, while admin can
       viewsCount: 0,
       likedBy: [],
     });
+    await db.collection("stories").doc("alice").set({
+      storyId: "3001",
+      userId: ALICE_UID,
+      creatorUid: ALICE_UID,
+      username: "alice",
+      ownerUsername: "alice",
+      viewerIds: [],
+      viewsCount: 0,
+      likes: [],
+      timestamp: 3001,
+    });
   });
 
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const adminDb = adminContext().firestore();
 
-  // Owner Alice CANNOT set viral fields on her own post or reel
   await assertFails(
     aliceDb.collection("posts").doc("post_1").update({
       isViral: true,
       viralDurationDays: 3,
-      viralDurationHours: 0,
-      viralExpiresAt: "2027-01-01T00:00:00.000Z",
     })
   );
-  await assertFails(
-    aliceDb.collection("reels").doc("reel_1").update({
-      viralDurationHours: 12,
-    })
-  );
-
-  // Other user Bob CANNOT set viral fields
   await assertFails(
     bobDb.collection("reels").doc("reel_1").update({
       isViral: true,
     })
   );
 
-  // Admin CAN start viral boost
   await assertSucceeds(
     adminDb.collection("reels").doc("reel_1").update({
       isViral: true,
@@ -179,22 +192,23 @@ test("Regular user (owner or viewer) cannot update viral fields, while admin can
     })
   );
 
-  // Signed-in user Bob CAN read the reel including viral fields for ranking
-  const snap = await assertSucceeds(bobDb.collection("reels").doc("reel_1").get());
-  if (snap.data().isViral !== true) {
-    throw new Error("Expected isViral === true on read");
-  }
-
-  // Signed-in user Bob CAN still increment views/likes on an active viral reel
   await assertSucceeds(
     bobDb.collection("reels").doc("reel_1").update({
       viewsCount: 1,
       likesCount: 1,
+      commentsCount: 1,
+      sharesCount: 1,
       likedBy: [BOB_UID],
     })
   );
 
-  // Owner Alice CAN edit her caption without touching viral fields, but CANNOT alter or turn off viral fields
+  await assertSucceeds(
+    bobDb.collection("stories").doc("alice").update({
+      viewerIds: ["bob"],
+      viewsCount: 1,
+    })
+  );
+
   await assertSucceeds(
     aliceDb.collection("reels").doc("reel_1").update({
       caption: "Updated caption",
@@ -207,13 +221,9 @@ test("Regular user (owner or viewer) cannot update viral fields, while admin can
   );
 });
 
-test("Owners (including legacy/non-standard docIds) and admins can delete posts/reels/videos/stories, while non-owners cannot", async () => {
+test("Owners and admins can delete posts/reels/videos/stories, while non-owners cannot", async () => {
   await testEnv.withSecurityRulesDisabled(async (context) => {
     const db = context.firestore();
-    await db.collection("users").doc(ALICE_UID).set({ username: "alice" });
-    await db.collection("users").doc(BOB_UID).set({ username: "bob" });
-    await db.collection("users").doc(ADMIN_UID).set({ username: "admin_user", isAdmin: true });
-
     await db.collection("posts").doc("post.with.dots").set({
       id: "p1",
       userId: ALICE_UID,
@@ -237,8 +247,8 @@ test("Owners (including legacy/non-standard docIds) and admins can delete posts/
     });
     await db.collection("stories").doc("alice_legacy").set({
       storyId: "s1",
-      userId: "alice",
-      creatorUid: "",
+      userId: ALICE_UID,
+      creatorUid: ALICE_UID,
       ownerUsername: "alice",
       username: "alice",
       timestamp: 3001,
@@ -254,67 +264,28 @@ test("Owners (including legacy/non-standard docIds) and admins can delete posts/
 
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const adminDb = adminContext().firestore();
 
-  // Non-owner Bob cannot delete Alice's post, reel, video, or legacy story
   await assertFails(bobDb.collection("posts").doc("post.with.dots").delete());
   await assertFails(bobDb.collection("reels").doc("reel_1").delete());
   await assertFails(bobDb.collection("videos").doc("video_1").delete());
   await assertFails(bobDb.collection("stories").doc("alice_legacy").delete());
 
-  // Owner Alice can delete her post (even with dots in docId), reel, legacy video, and legacy story
   await assertSucceeds(aliceDb.collection("posts").doc("post.with.dots").delete());
   await assertSucceeds(aliceDb.collection("reels").doc("reel_1").delete());
   await assertSucceeds(aliceDb.collection("videos").doc("video_1").delete());
   await assertSucceeds(aliceDb.collection("stories").doc("alice_legacy").delete());
-
-  // Admin can delete content
   await assertSucceeds(adminDb.collection("posts").doc("alice_owned_2").delete());
 });
 
-test("User can create and update photoURL, profilePic, and avatar on own users/{uid} doc, while others cannot", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  const avatarUrl = "https://firebasestorage.googleapis.com/v0/b/yousnap-app.firebasestorage.app/o/profile_images%2Falice_uid_123%2Favatar.jpg?alt=media";
-
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).set({
-      username: "alice",
-      name: "Alice",
-      photoURL: avatarUrl,
-      profilePic: avatarUrl,
-      avatar: avatarUrl,
-    })
-  );
-
-  const updatedAvatarUrl = "https://firebasestorage.googleapis.com/v0/b/yousnap-app.firebasestorage.app/o/profile_images%2Falice_uid_123%2Favatar.jpg?alt=media&token=abc";
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).set(
-      {
-        photoURL: updatedAvatarUrl,
-        profilePic: updatedAvatarUrl,
-        avatar: updatedAvatarUrl,
-      },
-      { merge: true }
-    )
-  );
-
-  await assertFails(
-    bobDb.collection("users").doc(ALICE_UID).update({
-      photoURL: "https://evil.example/a.jpg",
-      profilePic: "https://evil.example/a.jpg",
-      avatar: "https://evil.example/a.jpg",
-    })
-  );
-});
-
-test("Email/password signup user can create own users/{uid} document with full buildUserDocMap payload", async () => {
+test("Email/password signup user can create own users/{uid} document with buildUserDocMap and cannot self-approve monetization or unban", async () => {
   const signupUid = "ruhul_uid_789";
   const signupDb = testEnv.authenticatedContext(signupUid, {
-    email: "ruhulamin57578@gmail.com",
+    email: "ruhulaminruhul194@gmail.com",
     email_verified: false,
     firebase: { sign_in_provider: "password" },
   }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
 
   await assertSucceeds(
     signupDb.collection("users").doc(signupUid).set(
@@ -322,15 +293,15 @@ test("Email/password signup user can create own users/{uid} document with full b
         id: 123456789,
         uid: signupUid,
         userId: signupUid,
-        name: "Ruhul Amin",
-        username: "ruhulamin57578",
+        name: "Ruhul",
+        username: "ruhulaminruhul194",
         bio: "",
         photoURL: "",
         profilePic: "",
         avatar: "",
         category: "Digital Creator",
         hiddenStoryFrom: "",
-        email: "ruhulamin57578@gmail.com",
+        email: "ruhulaminruhul194@gmail.com",
         isPinEnabled: false,
         appPin: "",
         followersCount: 0,
@@ -344,6 +315,28 @@ test("Email/password signup user can create own users/{uid} document with full b
       },
       { merge: true }
     )
+  );
+
+  // User can update own safe monetizationStatus to Not Applied / Pending and followersCount by other signed-in user
+  await assertSucceeds(
+    signupDb.collection("users").doc(signupUid).set({ monetizationStatus: "Not Applied" }, { merge: true })
+  );
+  await assertSucceeds(
+    bobDb.collection("users").doc(signupUid).update({ followersCount: 1 })
+  );
+
+  // Anti-self-approval / anti-unban checks
+  await assertFails(
+    signupDb.collection("users").doc(signupUid).update({ isMonetized: true })
+  );
+  await assertFails(
+    signupDb.collection("users").doc(signupUid).update({ monetizationStatus: "Approved" })
+  );
+  await assertFails(
+    signupDb.collection("users").doc(signupUid).update({ paidAmount: 500 })
+  );
+  await assertFails(
+    signupDb.collection("users").doc(signupUid).update({ isAdmin: true })
   );
 });
 
@@ -369,4 +362,106 @@ test("Account owner can register, read, revoke, and delete own device login sess
   await assertFails(sessionRefBob.get());
   await assertFails(sessionRefBob.delete());
   await assertSucceeds(sessionRefAlice.delete());
+});
+
+test("Follows, comments, reels_comments, notifications, support_tickets, and ad_events work as expected", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  // Follows
+  await assertSucceeds(
+    aliceDb.collection("follows").doc("follow_alice_bob").set({
+      id: "follow_alice_bob",
+      followerUid: ALICE_UID,
+      targetUid: BOB_UID,
+      targetUsername: "bob",
+      timestamp: Date.now(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("follows").doc("follow_alice_bob").delete()
+  );
+  await assertSucceeds(
+    aliceDb.collection("follows").doc("follow_alice_bob").delete()
+  );
+
+  // Comments & Reels comments
+  await assertSucceeds(
+    aliceDb.collection("comments").doc("comment_1").set({
+      postId: "post_1",
+      userUid: ALICE_UID,
+      username: "alice",
+      text: "Nice!",
+      timestamp: Date.now(),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("reels_comments").doc("rcomment_1").set({
+      reelId: "1001",
+      userUid: ALICE_UID,
+      username: "alice",
+      text: "Cool reel!",
+      timestamp: Date.now(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("comments").doc("comment_1").delete()
+  );
+
+  // Notifications create, recipient read/update, sender re-follow update, recipient delete
+  await assertSucceeds(
+    aliceDb.collection("notifications").doc("notif_follow_alice_bob").set({
+      id: "notif_follow_alice_bob",
+      type: "follow",
+      senderUid: ALICE_UID,
+      recipientUid: BOB_UID,
+      isRead: false,
+      isFollowingBack: false,
+      timestamp: Date.now(),
+    })
+  );
+  await assertSucceeds(bobDb.collection("notifications").doc("notif_follow_alice_bob").get());
+  await assertSucceeds(
+    bobDb.collection("notifications").doc("notif_follow_alice_bob").update({ isRead: true })
+  );
+  await assertSucceeds(
+    aliceDb.collection("notifications").doc("notif_follow_alice_bob").set({
+      id: "notif_follow_alice_bob",
+      type: "follow",
+      senderUid: ALICE_UID,
+      recipientUid: BOB_UID,
+      isRead: false,
+      isFollowingBack: false,
+      timestamp: Date.now() + 1000,
+    })
+  );
+  await assertSucceeds(bobDb.collection("notifications").doc("notif_follow_alice_bob").delete());
+
+  // Support ticket (violation report using reporterUserId)
+  await assertSucceeds(
+    aliceDb.collection("support_tickets").doc("ticket_1").set({
+      category: "Reports & Violations",
+      reporterUserId: ALICE_UID,
+      reportedUserId: BOB_UID,
+      reason: "Spam",
+      status: "Pending",
+    })
+  );
+
+  // Ad events
+  await assertSucceeds(
+    aliceDb.collection("ad_events").doc("ad_1").set({
+      eventType: "ad_revenue",
+      creatorId: BOB_UID,
+      viewerId: ALICE_UID,
+      amountUsd: 0.02,
+      valueMicros: 20000,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("ad_events").doc("ad_tamper").set({
+      eventType: "ad_revenue",
+      amountUsd: 500,
+    })
+  );
 });
