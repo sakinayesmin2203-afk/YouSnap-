@@ -58,6 +58,7 @@ fun ForgotPasswordScreen(
     
     var newPasswordVisible by remember { mutableStateOf(false) }
     var confirmNewPasswordVisible by remember { mutableStateOf(false) }
+    var isLoading by remember { mutableStateOf(false) }
     var errorDialogText by remember { mutableStateOf<String?>(null) }
 
     // Soft Grey-Blue Gradient Background
@@ -189,6 +190,8 @@ fun ForgotPasswordScreen(
                             )
                         },
                         singleLine = true,
+                        enabled = !isLoading,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                         shape = RoundedCornerShape(50),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = Color.White,
@@ -199,7 +202,9 @@ fun ForgotPasswordScreen(
                             focusedTextColor = Color(0xFF1E293B),
                             unfocusedTextColor = Color(0xFF1E293B)
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("forgot_email_input")
                     )
 
                     // Field 2: New Password (completely rounded, leading Lock icon, trailing Eye toggle)
@@ -227,6 +232,7 @@ fun ForgotPasswordScreen(
                             }
                         },
                         singleLine = true,
+                        enabled = !isLoading,
                         visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         shape = RoundedCornerShape(50),
@@ -239,7 +245,9 @@ fun ForgotPasswordScreen(
                             focusedTextColor = Color(0xFF1E293B),
                             unfocusedTextColor = Color(0xFF1E293B)
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("forgot_new_password_input")
                     )
 
                     // Field 3: Confirm New Password (completely rounded, leading Lock icon, trailing Eye toggle)
@@ -267,6 +275,7 @@ fun ForgotPasswordScreen(
                             }
                         },
                         singleLine = true,
+                        enabled = !isLoading,
                         visualTransformation = if (confirmNewPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         shape = RoundedCornerShape(50),
@@ -279,7 +288,9 @@ fun ForgotPasswordScreen(
                             focusedTextColor = Color(0xFF1E293B),
                             unfocusedTextColor = Color(0xFF1E293B)
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("forgot_confirm_password_input")
                     )
 
                     Spacer(modifier = Modifier.height(4.dp))
@@ -287,6 +298,7 @@ fun ForgotPasswordScreen(
                     // Save Button: Orange Gradient Pill Button "Save Password →"
                     Button(
                         onClick = {
+                            if (isLoading) return@Button
                             val emailTrimmed = email.trim()
                             val passTrimmed = newPassword.trim()
                             val confirmTrimmed = confirmNewPassword.trim()
@@ -298,16 +310,23 @@ fun ForgotPasswordScreen(
                             } else if (passTrimmed != confirmTrimmed) {
                                 errorDialogText = "Password Mismatch!"
                             } else {
-                                // Reset the password on the local state flow
-                                val updated = viewModel.resetPassword(emailTrimmed, passTrimmed)
-                                if (updated) {
-                                    Toast.makeText(context, "Password updated successfully!", Toast.LENGTH_LONG).show()
-                                    viewModel.navigateBack()
-                                } else {
-                                    errorDialogText = "This email address is not registered!"
-                                }
+                                isLoading = true
+                                viewModel.resetPassword(
+                                    email = emailTrimmed,
+                                    newPassword = passTrimmed,
+                                    onSuccess = { message ->
+                                        isLoading = false
+                                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                        viewModel.navigateBack()
+                                    },
+                                    onError = { error ->
+                                        isLoading = false
+                                        errorDialogText = error
+                                    }
+                                )
                             }
                         },
+                        enabled = !isLoading,
                         colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
                         contentPadding = PaddingValues(),
                         shape = RoundedCornerShape(50),
@@ -315,6 +334,7 @@ fun ForgotPasswordScreen(
                             .fillMaxWidth()
                             .height(46.dp)
                             .shadow(4.dp, RoundedCornerShape(50))
+                            .testTag("forgot_save_password_button")
                     ) {
                         Box(
                             modifier = Modifier
@@ -329,12 +349,20 @@ fun ForgotPasswordScreen(
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = "Save Password →",
-                                color = Color.White,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            if (isLoading) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = "Save Password →",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }

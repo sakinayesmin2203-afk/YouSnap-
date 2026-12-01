@@ -16,8 +16,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -41,7 +41,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.layout.ContentScale
@@ -68,11 +67,8 @@ fun LoginScreen(
     onLoginSuccess: () -> Unit
 ) {
     val context = LocalContext.current
-    val registeredEmailOrPhone by viewModel.registeredEmailOrPhone.collectAsState()
-    val registeredPassword by viewModel.registeredPassword.collectAsState()
-    val adminPassword by viewModel.adminPassword.collectAsState()
-    
-    var emailOrPhone by remember { mutableStateOf("") }
+
+    var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var errorDialogText by remember { mutableStateOf<String?>(null) }
@@ -298,15 +294,15 @@ fun LoginScreen(
 
                     Spacer(modifier = Modifier.height(4.dp))
 
-                    // Field 1: Email (Outlined Box, completely rounded corners)
+                    // Field 1: Username (Outlined Box, completely rounded corners)
                     OutlinedTextField(
-                        value = emailOrPhone,
-                        onValueChange = { emailOrPhone = it },
-                        placeholder = { Text("Email or Phone Number", color = Color(0xFF888888), fontSize = 13.sp) },
+                        value = username,
+                        onValueChange = { username = it },
+                        placeholder = { Text("Username", color = Color(0xFF888888), fontSize = 13.sp) },
                         textStyle = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, color = Color(0xFF1E293B)),
                         leadingIcon = {
                             Icon(
-                                imageVector = Icons.Default.Email,
+                                imageVector = Icons.Default.Person,
                                 contentDescription = null,
                                 tint = Color(0xFF0F2C59), // Dark Blue/Navy Icon
                                 modifier = Modifier.size(20.dp)
@@ -323,7 +319,9 @@ fun LoginScreen(
                             focusedTextColor = Color(0xFF1E293B),
                             unfocusedTextColor = Color(0xFF1E293B)
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("login_username_input")
                     )
 
                     // Field 2: Password (Outlined Box, completely rounded corners)
@@ -363,7 +361,9 @@ fun LoginScreen(
                             focusedTextColor = Color(0xFF1E293B),
                             unfocusedTextColor = Color(0xFF1E293B)
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("login_password_input")
                     )
 
                     // Left-aligned Text Link: 'Forgot Password?'
@@ -381,6 +381,7 @@ fun LoginScreen(
                                 .clickable {
                                     viewModel.navigateTo(Screen.ForgotPassword)
                                 }
+                                .testTag("login_forgot_password_button")
                         )
                     }
 
@@ -389,15 +390,15 @@ fun LoginScreen(
                     // Login Button with Orange Gradient & "Login →"
                     Button(
                         onClick = {
-                            val enteredEmail = emailOrPhone.trim()
+                            val enteredUsername = username.trim()
                             val enteredPassword = password.trim()
 
-                            if (enteredEmail.isEmpty() || enteredPassword.isEmpty()) {
+                            if (enteredUsername.isEmpty() || enteredPassword.isEmpty()) {
                                 errorDialogText = "Please fill in all fields!"
                             } else {
                                 isLoading = true
                                 viewModel.loginWithFirebase(
-                                    email = enteredEmail,
+                                    usernameOrEmail = enteredUsername,
                                     pass = enteredPassword,
                                     onSuccess = {
                                         isLoading = false
@@ -417,6 +418,7 @@ fun LoginScreen(
                             .fillMaxWidth()
                             .height(46.dp)
                             .shadow(4.dp, RoundedCornerShape(50))
+                            .testTag("login_submit_button")
                     ) {
                         Box(
                             modifier = Modifier
@@ -491,6 +493,7 @@ fun LoginScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(46.dp)
+                            .testTag("login_google_button")
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -564,31 +567,6 @@ fun LoginScreen(
 
                     // Skip & Demo Login options removed as requested
                 }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Don't have an account? ",
-                    color = Color(0xFF0F172A), // Dark Navy Blue
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Text(
-                    text = "Sign Up",
-                    color = Color(0xFF0D47A1), // Blue Color
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    textDecoration = TextDecoration.Underline,
-                    modifier = Modifier.clickable {
-                        viewModel.navigateTo(Screen.SignUp)
-                    }
-                )
             }
         }
 

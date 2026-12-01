@@ -353,13 +353,13 @@ fun PrivacySecurityScreen(
     onBack: () -> Unit
 ) {
     var showChangePasswordDialog by remember { mutableStateOf(false) }
-    var currentPassword by remember { mutableStateOf("") }
+    var registeredEmail by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
-    var showCurrentPwd by remember { mutableStateOf(false) }
     var showNewPwd by remember { mutableStateOf(false) }
     var showConfirmPwd by remember { mutableStateOf(false) }
     var isUpdatingPassword by remember { mutableStateOf(false) }
+    var changePasswordError by remember { mutableStateOf<String?>(null) }
 
     // Change Password Dialog
     if (showChangePasswordDialog) {
@@ -367,6 +367,7 @@ fun PrivacySecurityScreen(
             onDismissRequest = {
                 if (!isUpdatingPassword) {
                     showChangePasswordDialog = false
+                    changePasswordError = null
                 }
             },
             icon = {
@@ -381,35 +382,46 @@ fun PrivacySecurityScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Enter your current password and choose a new password (min 6 characters).",
+                        "Enter your registered email and choose a new password (min 6 characters).",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                     )
 
                     OutlinedTextField(
-                        value = currentPassword,
-                        onValueChange = { currentPassword = it },
-                        label = { Text("Current Password") },
+                        value = registeredEmail,
+                        onValueChange = {
+                            registeredEmail = it
+                            changePasswordError = null
+                        },
+                        label = { Text("Registered Email Address") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Email,
+                                contentDescription = null
+                            )
+                        },
                         singleLine = true,
                         enabled = !isUpdatingPassword,
-                        visualTransformation = if (showCurrentPwd) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        trailingIcon = {
-                            IconButton(onClick = { showCurrentPwd = !showCurrentPwd }) {
-                                Icon(
-                                    imageVector = if (showCurrentPwd) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                    contentDescription = "Toggle current password visibility"
-                                )
-                            }
-                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("change_password_email_input")
                     )
 
                     OutlinedTextField(
                         value = newPassword,
-                        onValueChange = { newPassword = it },
+                        onValueChange = {
+                            newPassword = it
+                            changePasswordError = null
+                        },
                         label = { Text("New Password") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null
+                            )
+                        },
                         singleLine = true,
                         enabled = !isUpdatingPassword,
                         visualTransformation = if (showNewPwd) VisualTransformation.None else PasswordVisualTransformation(),
@@ -423,13 +435,24 @@ fun PrivacySecurityScreen(
                             }
                         },
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("change_password_new_input")
                     )
 
                     OutlinedTextField(
                         value = confirmPassword,
-                        onValueChange = { confirmPassword = it },
+                        onValueChange = {
+                            confirmPassword = it
+                            changePasswordError = null
+                        },
                         label = { Text("Confirm New Password") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null
+                            )
+                        },
                         singleLine = true,
                         enabled = !isUpdatingPassword,
                         visualTransformation = if (showConfirmPwd) VisualTransformation.None else PasswordVisualTransformation(),
@@ -443,34 +466,61 @@ fun PrivacySecurityScreen(
                             }
                         },
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("change_password_confirm_input")
                     )
+
+                    if (!changePasswordError.isNullOrBlank()) {
+                        Text(
+                            text = changePasswordError.orEmpty(),
+                            color = Color(0xFFD32F2F),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.testTag("change_password_error_text")
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     enabled = !isUpdatingPassword,
+                    modifier = Modifier.testTag("change_password_submit_button"),
                     onClick = {
+                        val trimmedEmail = registeredEmail.trim()
+                        val trimmedNewPwd = newPassword.trim()
+                        val trimmedConfirmPwd = confirmPassword.trim()
                         when {
-                            currentPassword.isBlank() -> {
-                                Toast.makeText(viewModel.app, "Please enter your current password.", Toast.LENGTH_SHORT).show()
+                            trimmedEmail.isEmpty() -> {
+                                val msg = "Please enter your registered email address."
+                                changePasswordError = msg
+                                Toast.makeText(viewModel.app, msg, Toast.LENGTH_SHORT).show()
                             }
-                            newPassword.length < 6 -> {
-                                Toast.makeText(viewModel.app, "New password must be at least 6 characters.", Toast.LENGTH_SHORT).show()
+                            trimmedNewPwd.length < 6 -> {
+                                val msg = "New password must be at least 6 characters."
+                                changePasswordError = msg
+                                Toast.makeText(viewModel.app, msg, Toast.LENGTH_SHORT).show()
                             }
-                            newPassword != confirmPassword -> {
-                                Toast.makeText(viewModel.app, "New passwords do not match!", Toast.LENGTH_SHORT).show()
+                            trimmedNewPwd != trimmedConfirmPwd -> {
+                                val msg = "New passwords do not match!"
+                                changePasswordError = msg
+                                Toast.makeText(viewModel.app, msg, Toast.LENGTH_SHORT).show()
                             }
                             else -> {
+                                changePasswordError = null
                                 isUpdatingPassword = true
-                                viewModel.changePassword(currentPassword, newPassword) { success, message ->
+                                viewModel.changePassword(trimmedEmail, trimmedNewPwd) { success, message ->
                                     isUpdatingPassword = false
-                                    Toast.makeText(viewModel.app, message, Toast.LENGTH_LONG).show()
                                     if (success) {
+                                        Toast.makeText(viewModel.app, message, Toast.LENGTH_LONG).show()
                                         showChangePasswordDialog = false
-                                        currentPassword = ""
+                                        registeredEmail = ""
                                         newPassword = ""
                                         confirmPassword = ""
+                                        changePasswordError = null
+                                    } else {
+                                        changePasswordError = message
+                                        Toast.makeText(viewModel.app, message, Toast.LENGTH_LONG).show()
                                     }
                                 }
                             }
@@ -491,7 +541,10 @@ fun PrivacySecurityScreen(
             dismissButton = {
                 TextButton(
                     enabled = !isUpdatingPassword,
-                    onClick = { showChangePasswordDialog = false }
+                    onClick = {
+                        showChangePasswordDialog = false
+                        changePasswordError = null
+                    }
                 ) {
                     Text("Cancel")
                 }
@@ -2394,12 +2447,14 @@ fun MonetizationScreen(
     val targetPhotos = 10
     val targetStories = 20
 
+    val isAutoFilled by viewModel.isMonetizationAutoFilled.collectAsState()
     val isFilledFromApplication = normalizedStatus == "pending" || normalizedStatus == "approved"
+    val isRequirementsFilled = isFilledFromApplication || isAutoFilled
 
-    val followers = if (isFilledFromApplication) maxOf(liveFollowers, targetFollowers) else liveFollowers
-    val videoViews = if (isFilledFromApplication) maxOf(liveVideoViews, targetViews) else liveVideoViews
-    val photoUploads = if (isFilledFromApplication) maxOf(livePhotoUploads, targetPhotos) else livePhotoUploads
-    val storiesUploaded = if (isFilledFromApplication) maxOf(liveStoriesUploaded, targetStories) else liveStoriesUploaded
+    val followers = if (isRequirementsFilled) maxOf(liveFollowers, targetFollowers) else liveFollowers
+    val videoViews = if (isRequirementsFilled) maxOf(liveVideoViews, targetViews) else liveVideoViews
+    val photoUploads = if (isRequirementsFilled) maxOf(livePhotoUploads, targetPhotos) else livePhotoUploads
+    val storiesUploaded = if (isRequirementsFilled) maxOf(liveStoriesUploaded, targetStories) else liveStoriesUploaded
 
     // Condition satisfaction checks
     val isFollowersMet = followers >= targetFollowers
@@ -2513,7 +2568,7 @@ fun MonetizationScreen(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Start
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = "Eligibility Requirements",
@@ -2521,6 +2576,55 @@ fun MonetizationScreen(
                     fontSize = 15.sp,
                     color = MaterialTheme.colorScheme.onSurface
                 )
+
+                if (!isFilledFromApplication) {
+                    val isAlreadyMetOrFilled = isAutoFilled || isRealEligible
+                    val buttonAccent = if (isAlreadyMetOrFilled) Color(0xFF2EB85C) else Color(0xFFE1306C)
+                    OutlinedButton(
+                        onClick = {
+                            if (isAutoFilled) {
+                                viewModel.setMonetizationAutoFilled(false)
+                                Toast.makeText(
+                                    viewModel.app,
+                                    "Auto fill cleared.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                viewModel.setMonetizationAutoFilled(true)
+                                Toast.makeText(
+                                    viewModel.app,
+                                    "Eligibility requirements auto-filled!",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        enabled = isAutoFilled || !isRealEligible,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, buttonAccent.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = buttonAccent.copy(alpha = 0.08f),
+                            contentColor = buttonAccent,
+                            disabledContainerColor = Color(0xFF2EB85C).copy(alpha = 0.08f),
+                            disabledContentColor = Color(0xFF2EB85C)
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .testTag("monetization_autofill_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isAlreadyMetOrFilled) Icons.Default.CheckCircle else Icons.Default.AutoFixHigh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isAlreadyMetOrFilled) "Auto Filled" else "Auto Fill",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
 
             // Metric Tracker 1: Followers

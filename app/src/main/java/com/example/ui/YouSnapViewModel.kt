@@ -29,6 +29,10 @@ import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.UserProfileChangeRequest
 import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.DocumentReference
@@ -67,7 +71,6 @@ import org.json.JSONObject
 sealed class Screen {
     object Splash : Screen()
     object Login : Screen()
-    object SignUp : Screen()
     object ForgotPassword : Screen()
     object Home : Screen()
     data class Reels(val startReelId: Int? = null, val startMediaUrl: String? = null) : Screen()
@@ -250,6 +253,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     
     // Monetization & Analytics state
     val monetizationStatus = MutableStateFlow("Not Eligible")
+    val isMonetizationAutoFilled = MutableStateFlow(false)
     val videoViewsCount = MutableStateFlow(0)
     val photoUploadsCount = MutableStateFlow(0)
     val storiesUploadedCount = MutableStateFlow(0)
@@ -660,6 +664,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         return@addAuthStateListener
                     }
                     hadSignedInFirebaseUser = true
+                    val hasGoogleProvider = user.providerData.any { it.providerId == GoogleAuthProvider.PROVIDER_ID }
+                    val userEmail = user.email?.trim()?.lowercase().orEmpty()
+                    if (hasGoogleProvider && userEmail.isNotBlank()) {
+                        recordRegisteredGoogleEmail(userEmail)
+                    }
                     fetchAndSyncUserProfile()
                     startListeningToFeedAndContent()
                     refreshHomeFeed(showIndicator = false)
@@ -679,7 +688,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     val screen = _currentScreen.value
                     val isAuthenticatedUi = screen !is Screen.Splash &&
                         screen !is Screen.Login &&
-                        screen !is Screen.SignUp &&
                         screen !is Screen.ForgotPassword
                     if (isAuthenticatedUi) {
                         val staleUid = prefs.getString("active_user_uid", null)
@@ -984,6 +992,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             myFollowersCount.value = 0
             myFollowingCount.value = 0
             monetizationStatus.value = "Not Eligible"
+            isMonetizationAutoFilled.value = false
             profileVisitsCount.value = 0
             recalculateCreatorStats()
             clearAndNavigateTo(Screen.Login)
@@ -1006,7 +1015,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         val activeUserAfterDelete = auth.currentUser
                         val signedInRecently = (activeUserAfterDelete?.metadata?.lastSignInTimestamp ?: 0L) > logoutStartedAtMs
                         val onAuthScreen = _currentScreen.value is Screen.Login ||
-                            _currentScreen.value is Screen.SignUp ||
                             _currentScreen.value is Screen.ForgotPassword
                         if (prefs.getBoolean("pending_logout_signout", false) &&
                             onAuthScreen &&
@@ -5115,12 +5123,170 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    fun resetPassword(email: String, pass: String): Boolean {
-        registeredPassword.value = pass
-        try {
-            auth.sendPasswordResetEmail(email)
-        } catch (e: Exception) {}
-        return true
+    private fun getRegisteredGoogleEmails(): Set<String> {
+        return prefs.getStringSet("registered_google_emails", emptySet())
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            ?: emptySet()
+    }
+
+    private fun recordRegisteredGoogleEmail(email: String) {
+        val clean = email.trim().lowercase()
+        if (clean.isBlank()) return
+        val updated = getRegisteredGoogleEmails().toMutableSet()
+        updated.add(clean)
+        prefs.edit().putStringSet("registered_google_emails", updated).apply()
+    }
+
+    private fun removeRegisteredGoogleEmail(email: String) {
+        val clean = email.trim().lowercase()
+        if (clean.isBlank()) return
+        val updated = getRegisteredGoogleEmails().toMutableSet()
+        if (updated.remove(clean)) {
+            prefs.edit().putStringSet("registered_google_emails", updated).apply()
+        }
+    }
+
+    private suspend fun isRegisteredGoogleGmailAccount(enteredEmail: String): Boolean {
+        val cleanEmail = enteredEmail.trim().lowercase()
+        if (cleanEmail.isBlank() || !cleanEmail.contains("@")) return false
+
+        val currentSignedInUser = auth.currentUser
+        if (currentSignedInUser != null) {
+            val activeAuthEmail = currentSignedInUser.email?.trim()?.lowercase().orEmpty()
+            val activeProfileEmail = _profileState.value.email.trim().lowercase()
+            val matchesActive = activeAuthEmail == cleanEmail || activeProfileEmail == cleanEmail
+            if (matchesActive) {
+                val hasGoogle = currentSignedInUser.providerData.any {
+                    it.providerId == GoogleAuthProvider.PROVIDER_ID
+                } || cleanEmail in getRegisteredGoogleEmails()
+                if (hasGoogle) return true
+            }
+            // When signed in, only the signed-in user's own registered Gmail account may be changed/reset
+            return false
+        }
+
+        if (cleanEmail in getRegisteredGoogleEmails()) return true
+
+        val cachedMatch = loadProfileFromPrefs(null, cleanEmail)?.email?.trim()?.lowercase() == cleanEmail
+        if (cachedMatch) return true
+
+        if (allUsers.value.any { it.email.trim().lowercase() == cleanEmail }) return true
+
+        return withContext(Dispatchers.IO) {
+            try {
+                val snap = withTimeoutOrNull(8_000L) {
+                    awaitTask(db.collection("users").whereEqualTo("email", cleanEmail).limit(1).get())
+                }
+                snap != null && !snap.isEmpty
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    private fun applyPasswordUpdateForSignedInUser(
+        user: com.google.firebase.auth.FirebaseUser,
+        registeredEmail: String,
+        newPassword: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        val hasPasswordProvider = user.providerData.any {
+            it.providerId == EmailAuthProvider.PROVIDER_ID
+        }
+
+        fun updateExistingPassword() {
+            user.updatePassword(newPassword)
+                .addOnSuccessListener {
+                    registeredPassword.value = newPassword
+                    onResult(true, "Password updated successfully!")
+                }
+                .addOnFailureListener { updateErr ->
+                    val errorMessage = when (updateErr) {
+                        is FirebaseAuthRecentLoginRequiredException ->
+                            "Please sign in again using Continue with Google and retry updating your password."
+                        is FirebaseTooManyRequestsException ->
+                            "Too many attempts. Please try again later."
+                        else ->
+                            updateErr.localizedMessage ?: "Failed to update password. Please try again."
+                    }
+                    onResult(false, errorMessage)
+                }
+        }
+
+        if (!hasPasswordProvider) {
+            val emailCredential = EmailAuthProvider.getCredential(registeredEmail, newPassword)
+            user.linkWithCredential(emailCredential)
+                .addOnSuccessListener {
+                    registeredPassword.value = newPassword
+                    onResult(true, "Password updated successfully!")
+                }
+                .addOnFailureListener { linkErr ->
+                    when (linkErr) {
+                        is FirebaseAuthUserCollisionException -> updateExistingPassword()
+                        is FirebaseAuthRecentLoginRequiredException ->
+                            onResult(
+                                false,
+                                "Please sign in again using Continue with Google and retry updating your password."
+                            )
+                        is FirebaseTooManyRequestsException ->
+                            onResult(false, "Too many attempts. Please try again later.")
+                        else ->
+                            onResult(false, linkErr.localizedMessage ?: "Failed to set password. Please try again.")
+                    }
+                }
+        } else {
+            updateExistingPassword()
+        }
+    }
+
+    fun resetPassword(
+        email: String,
+        newPassword: String,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val cleanEmail = email.trim().lowercase()
+        if (cleanEmail.isBlank()) {
+            onError("Gmail account Register নাই")
+            return
+        }
+        if (newPassword.length < 6) {
+            onError("Password must be at least 6 characters!")
+            return
+        }
+
+        viewModelScope.launch {
+            val isRegistered = isRegisteredGoogleGmailAccount(cleanEmail)
+            if (!isRegistered) {
+                onError("Gmail account Register নাই")
+                return@launch
+            }
+
+            val signedInUser = auth.currentUser
+            val signedInEmail = signedInUser?.email?.trim()?.lowercase().orEmpty()
+            if (signedInUser != null && signedInEmail == cleanEmail) {
+                applyPasswordUpdateForSignedInUser(signedInUser, cleanEmail, newPassword) { success, message ->
+                    if (success) {
+                        onSuccess(message)
+                    } else {
+                        onError(message)
+                    }
+                }
+                return@launch
+            }
+
+            try {
+                awaitTask(auth.sendPasswordResetEmail(cleanEmail))
+                registeredPassword.value = newPassword
+                onSuccess("Password reset link sent to $cleanEmail! Please check your Gmail inbox.")
+            } catch (e: FirebaseAuthInvalidUserException) {
+                onError("Gmail account Register নাই")
+            } catch (e: Exception) {
+                onError(e.localizedMessage ?: "Failed to reset password. Please try again.")
+            }
+        }
     }
 
     fun loginAsDemoUser(onSuccess: () -> Unit) {
@@ -5943,6 +6109,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val totalViews = maxOf(videoViewsCount.value, currentProfile.videoViewsCount).coerceAtLeast(0)
 
         monetizationStatus.value = "Pending"
+        isMonetizationAutoFilled.value = false
         val updatedProfile = currentProfile.copy(monetizationStatus = "Pending")
         _profileState.value = updatedProfile
         saveProfileToPrefs(updatedProfile, uid)
@@ -6000,6 +6167,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setMonetizationAutoFilled(enabled: Boolean) {
+        isMonetizationAutoFilled.value = enabled
+    }
+
     fun stopListeningToAccountStatus() {
         accountStatusListener?.remove()
         accountStatusListener = null
@@ -6038,6 +6209,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     editor.remove(emailPrefsKey(targetEmail))
                 }
                 editor.apply()
+                if (targetEmail.isNotBlank()) {
+                    removeRegisteredGoogleEmail(targetEmail)
+                }
 
                 if (targetUid.isNotBlank() || targetUsername.isNotBlank() || targetEmail.isNotBlank()) {
                     allUsers.value = allUsers.value.filterNot { user ->
@@ -6070,7 +6244,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     fun verifyCurrentAccountWithServer() {
         if (isAccountCreationInProgress || isHandlingAccountDeletion || isManualLogoutInProgress) return
         val screen = _currentScreen.value
-        if (screen is Screen.Login || screen is Screen.SignUp || screen is Screen.ForgotPassword) return
+        if (screen is Screen.Login || screen is Screen.ForgotPassword) return
         if (!isVerifyingAccountWithServer.compareAndSet(false, true)) return
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -6530,28 +6704,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun changePassword(
-        currentPassword: String,
+        registeredEmail: String,
         newPassword: String,
         onResult: (Boolean, String) -> Unit
     ) {
+        val cleanEmail = registeredEmail.trim().lowercase()
         val user = auth.currentUser
         if (user == null) {
-            onResult(false, "Please sign in with your account first to change your password.")
+            onResult(false, "Please sign in with Continue with Google first.")
             return
         }
-        val hasPasswordProvider = user.providerData.any {
-            it.providerId == EmailAuthProvider.PROVIDER_ID
-        }
-        val email = user.email?.trim().orEmpty()
-        if (!hasPasswordProvider || email.isBlank()) {
-            onResult(
-                false,
-                "Password change applies to email/password accounts. Google sign-in accounts manage passwords via Google Account."
-            )
-            return
-        }
-        if (currentPassword.isBlank()) {
-            onResult(false, "Please enter your current password.")
+        if (cleanEmail.isBlank()) {
+            onResult(false, "Gmail account Register নাই")
             return
         }
         if (newPassword.length < 6) {
@@ -6559,29 +6723,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        val credential = EmailAuthProvider.getCredential(email, currentPassword)
-        user.reauthenticate(credential)
-            .addOnSuccessListener {
-                user.updatePassword(newPassword)
-                    .addOnSuccessListener {
-                        registeredPassword.value = newPassword
-                        onResult(true, "Password updated successfully!")
-                    }
-                    .addOnFailureListener { updateErr ->
-                        onResult(
-                            false,
-                            updateErr.localizedMessage ?: "Failed to update password. Please try again."
-                        )
-                    }
-            }
-            .addOnFailureListener { reauthErr ->
-                val errorMessage = when (reauthErr) {
-                    is FirebaseAuthInvalidCredentialsException -> "Current password is incorrect."
-                    is FirebaseTooManyRequestsException -> "Too many attempts. Please try again later."
-                    else -> reauthErr.localizedMessage ?: "Re-authentication failed. Please check your current password."
-                }
-                onResult(false, errorMessage)
-            }
+        val activeAuthEmail = user.email?.trim()?.lowercase().orEmpty()
+        val activeProfileEmail = _profileState.value.email.trim().lowercase()
+        val effectiveRegisteredEmail = activeAuthEmail.ifBlank { activeProfileEmail }
+        val isGoogleRegistered = user.providerData.any {
+            it.providerId == GoogleAuthProvider.PROVIDER_ID
+        } || effectiveRegisteredEmail in getRegisteredGoogleEmails()
+
+        if (effectiveRegisteredEmail.isBlank() || cleanEmail != effectiveRegisteredEmail || !isGoogleRegistered) {
+            onResult(false, "Gmail account Register নাই")
+            return
+        }
+
+        applyPasswordUpdateForSignedInUser(user, cleanEmail, newPassword, onResult)
     }
 
     fun unblockUser(id: Int, username: String) {
@@ -6651,6 +6805,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 myFollowingCount.value = initialProfile.followingCount
                                 monetizationStatus.value = normalizeMonetizationStatus(initialProfile.monetizationStatus)
                                 saveProfileToPrefs(initialProfile, uid)
+                                recordRegisteredGoogleEmail(normalizedEmail)
                                 loadProfileVisitsFromPrefs()
                                 recalculateCreatorStats()
                                 loadFollowingFromFirestore()
@@ -6725,6 +6880,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             myFollowingCount.value = resolvedProfile.followingCount
                             monetizationStatus.value = resolvedMonetization
                             saveProfileToPrefs(resolvedProfile, uid)
+                            recordRegisteredGoogleEmail(normalizedEmail)
                             loadProfileVisitsFromPrefs()
                             recalculateCreatorStats()
                             loadFollowingFromFirestore()
@@ -6801,181 +6957,127 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun signUpWithFirebase(
-        name: String,
-        email: String,
-        pass: String,
-        profilePhotoUri: Uri? = null,
-        onSuccess: () -> Unit,
-        onError: (String) -> Unit
-    ) {
-        val cleanName = name.trim().take(80)
-        val normalizedEmail = email.trim().lowercase()
-        val defaultUsername = normalizedEmail.substringBefore("@").lowercase()
-            .replace(Regex("[^a-z0-9_]"), "")
-            .ifEmpty { "user" }
-            .take(50)
+    private fun findCachedEmailByUsername(cleanUsername: String): String? {
+        allUsers.value.firstOrNull {
+            it.username.equals(cleanUsername, ignoreCase = true) && it.email.isNotBlank()
+        }?.email?.trim()?.lowercase()?.let { return it }
 
+        for ((key, value) in prefs.all) {
+            if (!key.startsWith("profile_by_") || value !is String) continue
+            try {
+                val obj = JSONObject(value)
+                val cachedUsername = obj.optString("username", "").trim()
+                val cachedEmail = obj.optString("email", "").trim().lowercase()
+                if (cachedUsername.equals(cleanUsername, ignoreCase = true) && cachedEmail.isNotBlank()) {
+                    return cachedEmail
+                }
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    private suspend fun resolveEmailForLoginInput(rawInput: String): Result<String> {
+        val trimmed = rawInput.trim()
+        if (trimmed.contains("@") && trimmed.substringAfter("@").contains(".")) {
+            return Result.success(trimmed.lowercase())
+        }
+
+        val cleanUsername = trimmed.removePrefix("@").trim()
+        if (cleanUsername.isBlank()) {
+            return Result.failure(Exception("Please enter a valid username."))
+        }
+
+        findCachedEmailByUsername(cleanUsername)?.let { return Result.success(it) }
+
+        return withContext(Dispatchers.IO) {
+            var permissionBlocked = false
+            val candidates = listOf(cleanUsername, cleanUsername.lowercase()).distinct()
+
+            for (candidate in candidates) {
+                try {
+                    val mapDoc = withTimeoutOrNull(6_000L) {
+                        awaitTask(db.collection("usernames").document(candidate.lowercase()).get())
+                    }
+                    val mappedEmail = mapDoc?.getString("email")?.trim()?.lowercase().orEmpty()
+                    if (mappedEmail.isNotBlank()) {
+                        return@withContext Result.success(mappedEmail)
+                    }
+                } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+                    if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        permissionBlocked = true
+                    }
+                } catch (_: Exception) {}
+            }
+
+            for (candidate in candidates) {
+                try {
+                    val snap = withTimeoutOrNull(8_000L) {
+                        awaitTask(db.collection("users").whereEqualTo("username", candidate).limit(1).get())
+                    }
+                    val matchedEmail = snap?.documents?.firstOrNull()?.getString("email")?.trim()?.lowercase().orEmpty()
+                    if (matchedEmail.isNotBlank()) {
+                        return@withContext Result.success(matchedEmail)
+                    }
+                } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+                    if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                        permissionBlocked = true
+                    }
+                } catch (_: Exception) {}
+            }
+
+            if (permissionBlocked) {
+                Result.failure(
+                    Exception("Unable to look up username @$cleanUsername before sign-in. Please check Firestore username lookup permissions or use Continue with Google.")
+                )
+            } else {
+                Result.failure(Exception("No account found for username @$cleanUsername."))
+            }
+        }
+    }
+
+    fun loginWithFirebase(usernameOrEmail: String, pass: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
         pendingLogoutJob?.cancel()
         prefs.edit().remove("pending_logout_signout").apply()
 
         viewModelScope.launch {
-            isAccountCreationInProgress = true
-            var didSignInDuringSignup = false
-            try {
-                val existingCurrent = auth.currentUser
-                val firebaseUser = if (existingCurrent != null &&
-                    existingCurrent.email.equals(normalizedEmail, ignoreCase = true)
-                ) {
-                    existingCurrent
-                } else {
-                    try {
-                        val authResult = awaitTask(auth.createUserWithEmailAndPassword(normalizedEmail, pass))
-                        didSignInDuringSignup = true
-                        authResult.user ?: throw Exception("Account creation succeeded, but user session was unavailable.")
-                    } catch (collision: com.google.firebase.auth.FirebaseAuthUserCollisionException) {
-                        val signInResult = try {
-                            awaitTask(auth.signInWithEmailAndPassword(normalizedEmail, pass))
-                        } catch (_: Exception) {
-                            throw Exception("An account with this email already exists. Please log in instead.")
-                        }
-                        val recoveredUser = signInResult.user
-                            ?: throw Exception("An account with this email already exists. Please log in instead.")
-                        didSignInDuringSignup = true
-                        val existingProfileDoc = try {
-                            withContext(Dispatchers.IO) {
-                                withTimeoutOrNull(10_000L) {
-                                    awaitTask(db.collection("users").document(recoveredUser.uid).get(Source.SERVER))
-                                }
-                            }
-                        } catch (_: Exception) {
-                            null
-                        }
-                        if (existingProfileDoc != null && existingProfileDoc.exists()) {
-                            try { auth.signOut() } catch (_: Throwable) {}
-                            throw Exception("An account with this email already exists. Please log in instead.")
-                        }
-                        recoveredUser
-                    }
+            val emailResult = resolveEmailForLoginInput(usernameOrEmail)
+            val normalizedEmail = emailResult.getOrElse { err ->
+                onError(err.localizedMessage ?: "Account not found. Please check your username.")
+                return@launch
+            }
+
+            auth.signInWithEmailAndPassword(normalizedEmail, pass).addOnSuccessListener { result ->
+                val uid = result.user?.uid
+                val cached = loadProfileFromPrefs(uid, normalizedEmail)
+                if (cached != null) {
+                    _profileState.value = cached
+                    saveProfileToPrefs(cached, uid)
+                } else if (uid != null) {
+                    val fallback = ProfileEntity(
+                        id = uid.hashCode(),
+                        name = normalizedEmail.substringBefore("@"),
+                        username = usernameOrEmail.trim().removePrefix("@").takeIf {
+                            it.isNotBlank() && !it.contains("@")
+                        }?.take(50) ?: normalizedEmail.substringBefore("@").lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(50),
+                        email = normalizedEmail
+                    )
+                    _profileState.value = fallback
+                    saveProfileToPrefs(fallback, uid)
                 }
-
-                val uid = firebaseUser.uid
-                // Ensure the freshly created/recovered Firebase Auth ID token is ready for Firestore rules evaluation.
-                try {
-                    awaitTask(firebaseUser.getIdToken(true))
-                } catch (_: Exception) {}
-
-                val uploadedPhotoUrl = if (profilePhotoUri != null) {
-                    val uploadResult = uploadProfileImageToFirebaseStorage(uid, profilePhotoUri.toString())
-                    if (uploadResult.isFailure) {
-                        val errMsg = uploadResult.exceptionOrNull()?.localizedMessage
-                            ?: "Please try again."
-                        onError("Account created, but profile photo upload failed: $errMsg")
-                        return@launch
-                    }
-                    uploadResult.getOrThrow()
-                } else {
-                    ProfilePhotoUtils.normalizeRemotePhotoUrl(firebaseUser.photoUrl?.toString())
-                }
-
-                try {
-                    val reqBuilder = UserProfileChangeRequest.Builder()
-                        .setDisplayName(cleanName)
-                    if (uploadedPhotoUrl.isNotBlank()) {
-                        reqBuilder.setPhotoUri(Uri.parse(uploadedPhotoUrl))
-                    }
-                    awaitTask(firebaseUser.updateProfile(reqBuilder.build()))
-                } catch (_: Exception) {}
-
-                val profile = ProfileEntity(
-                    id = uid.hashCode(),
-                    name = cleanName,
-                    username = defaultUsername,
-                    email = normalizedEmail,
-                    profilePic = uploadedPhotoUrl
-                )
-
-                try {
-                    withContext(Dispatchers.IO) {
-                        val saved = withTimeoutOrNull(25_000L) {
-                            awaitTask(
-                                db.collection("users").document(uid)
-                                    .set(buildUserDocMap(profile, uid), SetOptions.merge())
-                            )
-                            true
-                        } ?: false
-                        if (!saved) {
-                            throw Exception("Timed out while saving your profile to Firestore. Please try again.")
-                        }
-                    }
-                } catch (writeErr: Exception) {
-                    try { auth.signOut() } catch (_: Throwable) {}
-                    throw writeErr
-                }
-
-                _profileState.value = profile
-                saveProfileToPrefs(profile, uid)
                 prefs.edit().remove("pending_logout_signout").apply()
                 loadProfileVisitsFromPrefs()
                 recalculateCreatorStats()
+                fetchAndSyncUserProfile()
                 loadFollowingFromFirestore()
                 startListeningToNotifications()
                 startListeningToAccountStatus()
                 registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
                 startListeningToLoginSessions()
-                startListeningToMonetizationStatus()
                 syncFcmToken()
                 refreshHomeFeed()
                 onSuccess()
-            } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
-                android.util.Log.e("YouSnapViewModel", "signUpWithFirebase Firestore error (${e.code}): ${e.message}", e)
-                if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    onError("PERMISSION_DENIED: Missing or insufficient permissions while saving your profile in Firestore. Please ensure the latest Firestore Rules are published in Firebase Console.")
-                } else {
-                    onError(e.localizedMessage ?: "Sign up failed. Please try again.")
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("YouSnapViewModel", "signUpWithFirebase failed: ${e.message}", e)
-                onError(e.localizedMessage ?: "Sign up failed. Please try again.")
-            } finally {
-                isAccountCreationInProgress = false
-            }
+            }.addOnFailureListener { onError(it.message ?: "Login failed") }
         }
-    }
-
-    fun loginWithFirebase(email: String, pass: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
-        val normalizedEmail = email.trim().lowercase()
-        pendingLogoutJob?.cancel()
-        prefs.edit().remove("pending_logout_signout").apply()
-        auth.signInWithEmailAndPassword(normalizedEmail, pass).addOnSuccessListener { result ->
-            val uid = result.user?.uid
-            val cached = loadProfileFromPrefs(uid, normalizedEmail)
-            if (cached != null) {
-                _profileState.value = cached
-                saveProfileToPrefs(cached, uid)
-            } else if (uid != null) {
-                val fallback = ProfileEntity(
-                    id = uid.hashCode(),
-                    name = normalizedEmail.substringBefore("@"),
-                    username = normalizedEmail.substringBefore("@").lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(50),
-                    email = normalizedEmail
-                )
-                _profileState.value = fallback
-                saveProfileToPrefs(fallback, uid)
-            }
-            prefs.edit().remove("pending_logout_signout").apply()
-            loadProfileVisitsFromPrefs()
-            recalculateCreatorStats()
-            fetchAndSyncUserProfile()
-            loadFollowingFromFirestore()
-            startListeningToNotifications()
-            startListeningToAccountStatus()
-            registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
-            startListeningToLoginSessions()
-            syncFcmToken()
-            refreshHomeFeed()
-            onSuccess()
-        }.addOnFailureListener { onError(it.message ?: "Login failed") }
     }
 
     private fun markUrlDeleted(url: String) {

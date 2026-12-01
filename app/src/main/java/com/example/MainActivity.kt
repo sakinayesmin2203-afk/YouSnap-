@@ -199,7 +199,6 @@ class MainActivity : ComponentActivity() {
             val isAuthenticatedScreen = remember(currentScreen) {
                 currentScreen !is Screen.Splash &&
                     currentScreen !is Screen.Login &&
-                    currentScreen !is Screen.SignUp &&
                     currentScreen !is Screen.ForgotPassword
             }
 
@@ -318,11 +317,6 @@ class MainActivity : ComponentActivity() {
                             is Screen.Login -> com.example.ui.screens.LoginScreen(
                                 viewModel = viewModel,
                                 onLoginSuccess = { viewModel.clearAndNavigateTo(Screen.Home) }
-                            )
-
-                            is Screen.SignUp -> SignUpScreen(
-                                viewModel = viewModel,
-                                onSignUpSuccess = { viewModel.clearAndNavigateTo(Screen.Home) }
                             )
 
                             is Screen.ForgotPassword -> ForgotPasswordScreen(
