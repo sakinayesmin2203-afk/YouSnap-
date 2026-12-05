@@ -212,6 +212,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     @Volatile
     private var isManualLogoutInProgress: Boolean = false
     @Volatile
+    private var isPasswordResetInProgress: Boolean = false
+    @Volatile
     private var hadSignedInFirebaseUser: Boolean = false
     private var monetizationStatusListener: ListenerRegistration? = null
     private var monetizationRequestsListener: ListenerRegistration? = null
@@ -236,6 +238,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     private var isRegisteringDeviceSession: Boolean = false
     @Volatile
     private var isHandlingRemoteSessionRevocation: Boolean = false
+    private var lastDeviceDocSyncUid: String? = null
+    private var lastDeviceDocSyncAtMs: Long = 0L
     private var pendingLogoutJob: kotlinx.coroutines.Job? = null
 
     val registeredEmailOrPhone = MutableStateFlow("")
@@ -656,6 +660,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         try {
             hadSignedInFirebaseUser = auth.currentUser != null
             auth.addAuthStateListener { firebaseAuth ->
+                if (isPasswordResetInProgress) {
+                    return@addAuthStateListener
+                }
                 val user = firebaseAuth.currentUser
                 currentUser.value = user
                 AdMobRevenueTracker.setFallbackViewerUid(activeUserUid())
@@ -682,7 +689,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 } else if (hadSignedInFirebaseUser &&
                     !isManualLogoutInProgress &&
                     !isAccountCreationInProgress &&
-                    !isHandlingAccountDeletion
+                    !isHandlingAccountDeletion &&
+                    !isPasswordResetInProgress
                 ) {
                     hadSignedInFirebaseUser = false
                     val screen = _currentScreen.value
@@ -979,6 +987,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             stopListeningToLoginSessions()
             stopListeningToMonetizationStatus()
             stopListeningToFeedAndContent()
+            lastDeviceDocSyncUid = null
+            lastDeviceDocSyncAtMs = 0L
             loginDevices.value = emptyList()
             sessionLoggedAdViewMediaKeys.clear()
             AdMobRevenueTracker.clearActiveMediaContext()
@@ -1097,7 +1107,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             "storiesUploadedCount" to profile.storiesUploadedCount,
             "monetizationStatus" to profile.monetizationStatus,
             "profileLink" to link
-        )
+        ) + buildCurrentDeviceMetadataMap()
     }
 
     fun resolveUidForUsername(username: String): String? {
@@ -5206,6 +5216,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     val errorMessage = when (updateErr) {
                         is FirebaseAuthRecentLoginRequiredException ->
                             "Please sign in again using Continue with Google and retry updating your password."
+                        is com.google.firebase.auth.FirebaseAuthWeakPasswordException ->
+                            "Password is too weak. Please choose a stronger password (min 6 characters)."
                         is FirebaseTooManyRequestsException ->
                             "Too many attempts. Please try again later."
                         else ->
@@ -5230,6 +5242,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 false,
                                 "Please sign in again using Continue with Google and retry updating your password."
                             )
+                        is com.google.firebase.auth.FirebaseAuthWeakPasswordException ->
+                            onResult(false, "Password is too weak. Please choose a stronger password (min 6 characters).")
                         is FirebaseTooManyRequestsException ->
                             onResult(false, "Too many attempts. Please try again later.")
                         else ->
@@ -5241,10 +5255,152 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun isCurrentUserMatchingEmail(email: String): Boolean {
+        val cleanEmail = email.trim().lowercase()
+        val signedInEmail = auth.currentUser?.email?.trim()?.lowercase().orEmpty()
+        return cleanEmail.isNotBlank() && auth.currentUser != null && signedInEmail == cleanEmail
+    }
+
+    fun completeForgotPasswordWithGoogleToken(
+        email: String,
+        newPassword: String,
+        idToken: String?,
+        onSuccess: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val cleanEmail = email.trim().lowercase()
+        if (cleanEmail.isBlank() || !cleanEmail.contains("@")) {
+            onError("Gmail account Register নাই")
+            return
+        }
+        if (newPassword.length < 6) {
+            onError("Password must be at least 6 characters!")
+            return
+        }
+        if (idToken.isNullOrBlank()) {
+            onError("Google verification token is missing. Please try again.")
+            return
+        }
+
+        pendingLogoutJob?.cancel()
+        isPasswordResetInProgress = true
+        prefs.edit().remove("pending_logout_signout").apply()
+
+        fun finishResetCleanup(deleteUnregisteredUser: com.google.firebase.auth.FirebaseUser? = null, onDone: () -> Unit) {
+            val completeSignOut = {
+                try {
+                    auth.signOut()
+                } catch (_: Throwable) {}
+                prefs.edit()
+                    .remove("active_user_email")
+                    .remove("active_user_uid")
+                    .remove("pending_logout_signout")
+                    .apply()
+                currentUser.value = null
+                hadSignedInFirebaseUser = false
+                isPasswordResetInProgress = false
+                onDone()
+            }
+
+            if (deleteUnregisteredUser != null) {
+                try {
+                    deleteUnregisteredUser.delete().addOnCompleteListener {
+                        completeSignOut()
+                    }
+                } catch (_: Throwable) {
+                    completeSignOut()
+                }
+            } else {
+                completeSignOut()
+            }
+        }
+
+        try {
+            val credential = GoogleAuthProvider.getCredential(idToken, null)
+            auth.signInWithCredential(credential)
+                .addOnSuccessListener { result ->
+                    val user = result.user ?: auth.currentUser
+                    val isNewFirebaseUser = result.additionalUserInfo?.isNewUser == true
+                    val authEmail = user?.email?.trim()?.lowercase().orEmpty()
+
+                    if (user == null || authEmail != cleanEmail) {
+                        finishResetCleanup(if (isNewFirebaseUser) user else null) {
+                            onError("Gmail account Register নাই")
+                        }
+                        return@addOnSuccessListener
+                    }
+
+                    if (isNewFirebaseUser) {
+                        removeRegisteredGoogleEmail(cleanEmail)
+                        finishResetCleanup(deleteUnregisteredUser = user) {
+                            onError("Gmail account Register নাই")
+                        }
+                        return@addOnSuccessListener
+                    }
+
+                    db.collection("users").document(user.uid).get(Source.SERVER)
+                        .addOnSuccessListener { doc ->
+                            val status = doc.getString("status")?.trim().orEmpty()
+                            val isDeletedFlag = doc.getBoolean("isDeleted") == true ||
+                                doc.getBoolean("deleted") == true ||
+                                status.equals("Deleted", ignoreCase = true)
+
+                            if (!doc.exists() || isDeletedFlag) {
+                                removeRegisteredGoogleEmail(cleanEmail)
+                                finishResetCleanup {
+                                    onError("Gmail account Register নাই")
+                                }
+                                return@addOnSuccessListener
+                            }
+
+                            val remoteProfile = extractUserProfileFromDoc(doc)?.let { extracted ->
+                                extracted.copy(email = extracted.email.ifBlank { cleanEmail })
+                            } ?: ProfileEntity(
+                                id = user.uid.hashCode(),
+                                name = cleanEmail.substringBefore("@"),
+                                username = cleanEmail.substringBefore("@").lowercase()
+                                    .replace(Regex("[^a-z0-9_]"), "")
+                                    .ifEmpty { "user" }
+                                    .take(50),
+                                email = cleanEmail
+                            )
+                            saveProfileToPrefs(remoteProfile, user.uid)
+                            recordRegisteredGoogleEmail(cleanEmail)
+
+                            applyPasswordUpdateForSignedInUser(user, cleanEmail, newPassword) { success, message ->
+                                finishResetCleanup {
+                                    if (success) {
+                                        val usernameLabel = remoteProfile.username.takeIf { it.isNotBlank() }?.let { " (@$it)" }.orEmpty()
+                                        onSuccess("Password updated successfully! You can now log in with your username$usernameLabel and new password.")
+                                    } else {
+                                        onError(message)
+                                    }
+                                }
+                            }
+                        }
+                        .addOnFailureListener { getErr ->
+                            finishResetCleanup {
+                                onError("Failed to verify registered account: ${getErr.localizedMessage ?: "Please check your internet connection and try again."}")
+                            }
+                        }
+                }
+                .addOnFailureListener { authErr ->
+                    finishResetCleanup {
+                        onError("Google verification failed: ${authErr.localizedMessage ?: "Please try again."}")
+                    }
+                }
+        } catch (e: Throwable) {
+            finishResetCleanup {
+                onError("Google verification failed: ${e.localizedMessage ?: "Please try again."}")
+            }
+        }
+    }
+
     fun resetPassword(
         email: String,
         newPassword: String,
         onSuccess: (String) -> Unit,
+        onReauthRequired: () -> Unit = {},
         onError: (String) -> Unit
     ) {
         val cleanEmail = email.trim().lowercase()
@@ -5257,36 +5413,29 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        viewModelScope.launch {
-            val isRegistered = isRegisteredGoogleGmailAccount(cleanEmail)
-            if (!isRegistered) {
-                onError("Gmail account Register নাই")
-                return@launch
-            }
-
-            val signedInUser = auth.currentUser
-            val signedInEmail = signedInUser?.email?.trim()?.lowercase().orEmpty()
-            if (signedInUser != null && signedInEmail == cleanEmail) {
+        val signedInUser = auth.currentUser
+        val signedInEmail = signedInUser?.email?.trim()?.lowercase().orEmpty()
+        if (signedInUser != null && signedInEmail == cleanEmail) {
+            viewModelScope.launch {
+                val isRegistered = isRegisteredGoogleGmailAccount(cleanEmail)
+                if (!isRegistered) {
+                    onError("Gmail account Register নাই")
+                    return@launch
+                }
                 applyPasswordUpdateForSignedInUser(signedInUser, cleanEmail, newPassword) { success, message ->
                     if (success) {
                         onSuccess(message)
+                    } else if (message.contains("sign in again", ignoreCase = true)) {
+                        onReauthRequired()
                     } else {
                         onError(message)
                     }
                 }
-                return@launch
             }
-
-            try {
-                awaitTask(auth.sendPasswordResetEmail(cleanEmail))
-                registeredPassword.value = newPassword
-                onSuccess("Password reset link sent to $cleanEmail! Please check your Gmail inbox.")
-            } catch (e: FirebaseAuthInvalidUserException) {
-                onError("Gmail account Register নাই")
-            } catch (e: Exception) {
-                onError(e.localizedMessage ?: "Failed to reset password. Please try again.")
-            }
+            return
         }
+
+        onReauthRequired()
     }
 
     fun loginAsDemoUser(onSuccess: () -> Unit) {
@@ -5606,23 +5755,77 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
     private fun getCurrentDeviceName(): String {
         val manufacturer = android.os.Build.MANUFACTURER.orEmpty().trim()
+        val brand = android.os.Build.BRAND.orEmpty().trim()
         val model = android.os.Build.MODEL.orEmpty().trim()
-        val prettyManufacturer = manufacturer.replaceFirstChar {
+        val vendor = when {
+            brand.isNotBlank() && model.startsWith(brand, ignoreCase = true) -> brand
+            manufacturer.isNotBlank() -> manufacturer
+            else -> brand
+        }.replaceFirstChar {
             if (it.isLowerCase()) it.titlecase(java.util.Locale.getDefault()) else it.toString()
         }
         val raw = when {
-            model.isBlank() && prettyManufacturer.isNotBlank() -> "$prettyManufacturer Phone"
+            model.isBlank() && vendor.isNotBlank() -> "$vendor Phone"
             model.isBlank() -> "Android Phone"
-            prettyManufacturer.isNotBlank() && !model.startsWith(prettyManufacturer, ignoreCase = true) ->
-                "$prettyManufacturer $model"
+            vendor.isNotBlank() && !model.startsWith(vendor, ignoreCase = true) ->
+                "$vendor $model"
             else -> model
         }
         return raw.trim().take(120).ifBlank { "Android Phone" }
     }
 
+    private fun getCurrentDeviceBrand(): String {
+        val rawBrand = android.os.Build.MANUFACTURER.orEmpty().trim()
+            .ifBlank { android.os.Build.BRAND.orEmpty().trim() }
+        return rawBrand.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase(java.util.Locale.getDefault()) else it.toString()
+        }.take(60).ifBlank { "Android" }
+    }
+
+    private fun getCurrentDeviceModel(): String {
+        return android.os.Build.MODEL.orEmpty().trim().take(80).ifBlank { "Unknown" }
+    }
+
     private fun getCurrentDeviceOsInfo(): String {
         val release = android.os.Build.VERSION.RELEASE.orEmpty().trim()
         return if (release.isNotBlank()) "Android $release".take(60) else "Android Mobile"
+    }
+
+    private fun buildCurrentDeviceMetadataMap(): Map<String, Any> {
+        return mapOf(
+            "deviceName" to getCurrentDeviceName(),
+            "deviceBrand" to getCurrentDeviceBrand(),
+            "deviceModel" to getCurrentDeviceModel(),
+            "osVersion" to getCurrentDeviceOsInfo(),
+            "platform" to "Android",
+            "lastSeenAt" to FieldValue.serverTimestamp()
+        )
+    }
+
+    fun syncDeviceMetadataToUserDoc(uidOverride: String? = null, force: Boolean = false) {
+        val currentAuthUid = auth.currentUser?.uid?.trim().orEmpty()
+        val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() } ?: currentAuthUid
+        if (uid.isBlank() || currentAuthUid != uid) return
+        if (prefs.getBoolean("pending_logout_signout", false) ||
+            isPasswordResetInProgress ||
+            isHandlingAccountDeletion ||
+            isManualLogoutInProgress
+        ) return
+
+        val now = System.currentTimeMillis()
+        if (!force && lastDeviceDocSyncUid == uid && (now - lastDeviceDocSyncAtMs) < 15_000L) {
+            return
+        }
+        lastDeviceDocSyncUid = uid
+        lastDeviceDocSyncAtMs = now
+
+        val deviceFields = buildCurrentDeviceMetadataMap()
+        db.collection("users")
+            .document(uid)
+            .update(deviceFields)
+            .addOnFailureListener { e ->
+                android.util.Log.w("YouSnapViewModel", "Device metadata sync notice: ${e.message}")
+            }
     }
 
     private fun formatDeviceSessionTimeAgo(timestampMs: Long): String {
@@ -5644,6 +5847,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     fun registerCurrentDeviceSession(uidOverride: String? = null, isFreshLogin: Boolean = false) {
         val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() } ?: auth.currentUser?.uid ?: return
         if (prefs.getBoolean("pending_logout_signout", false)) return
+        syncDeviceMetadataToUserDoc(uidOverride = uid, force = isFreshLogin)
         val sessionId = getOrCreateDeviceSessionId()
         val deviceName = getCurrentDeviceName()
         val osInfo = getCurrentDeviceOsInfo()
@@ -6242,14 +6446,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun verifyCurrentAccountWithServer() {
-        if (isAccountCreationInProgress || isHandlingAccountDeletion || isManualLogoutInProgress) return
+        if (isAccountCreationInProgress || isHandlingAccountDeletion || isManualLogoutInProgress || isPasswordResetInProgress) return
         val screen = _currentScreen.value
         if (screen is Screen.Login || screen is Screen.ForgotPassword) return
         if (!isVerifyingAccountWithServer.compareAndSet(false, true)) return
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                if (isAccountCreationInProgress || isHandlingAccountDeletion || isManualLogoutInProgress) return@launch
+                if (isAccountCreationInProgress || isHandlingAccountDeletion || isManualLogoutInProgress || isPasswordResetInProgress) return@launch
                 val user = auth.currentUser
                 if (user == null) {
                     val staleUid = prefs.getString("active_user_uid", null)
@@ -6326,6 +6530,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             handleRemoteSessionRevoked(uid)
                             return@launch
                         }
+                    }
+
+                    if (serverDoc != null && serverDoc.exists()) {
+                        syncDeviceMetadataToUserDoc(uidOverride = uid, force = true)
                     }
                 } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
                     if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED) {

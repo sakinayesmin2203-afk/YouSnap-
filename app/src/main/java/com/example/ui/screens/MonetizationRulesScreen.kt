@@ -135,7 +135,7 @@ fun MonetizationRulesScreen(
             EligibilityCriterion(
                 number = 6,
                 title = "Payout Threshold",
-                description = "Monetized accounts with approval can receive payouts to their bank account or UPI ID once earnings reach a minimum of \$50.",
+                description = "Monetized accounts with approval can receive payouts to their bank account or UPI ID once earnings reach a minimum of \$10.",
                 icon = Icons.Filled.AccountBalanceWallet
             )
         )

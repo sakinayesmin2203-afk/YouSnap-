@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.util.Patterns
 import com.example.ui.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -45,6 +49,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.Screen
 import com.example.ui.YouSnapViewModel
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,6 +67,103 @@ fun ForgotPasswordScreen(
     var confirmNewPasswordVisible by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var errorDialogText by remember { mutableStateOf<String?>(null) }
+    var successDialogText by remember { mutableStateOf<String?>(null) }
+    var pendingResetEmail by remember { mutableStateOf("") }
+    var pendingResetPassword by remember { mutableStateOf("") }
+
+    val googleSignInClient = remember(context) {
+        val gsoBuilder = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestEmail()
+            .requestProfile()
+
+        val defaultClientId = "87251634633-uc5e77coc96arckiac2si98e0ims7qfm.apps.googleusercontent.com"
+        val webClientIdResId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        val webClientId = if (webClientIdResId != 0) {
+            try {
+                context.getString(webClientIdResId)
+            } catch (_: Throwable) {
+                defaultClientId
+            }
+        } else {
+            defaultClientId
+        }
+        if (webClientId.isNotBlank()) {
+            gsoBuilder.requestIdToken(webClientId)
+        }
+        GoogleSignIn.getClient(context, gsoBuilder.build())
+    }
+
+    val googleVerifyLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK || result.data == null) {
+            isLoading = false
+            errorDialogText = "Google verification canceled. Please select your registered Gmail ($pendingResetEmail) to save the new password."
+            return@rememberLauncherForActivityResult
+        }
+
+        try {
+            val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+            val account = task.getResult(ApiException::class.java)
+            val selectedEmail = account?.email?.trim()?.lowercase().orEmpty()
+            val idToken = account?.idToken
+
+            if (selectedEmail.isBlank()) {
+                isLoading = false
+                errorDialogText = "Could not read your Google email. Please try again."
+                return@rememberLauncherForActivityResult
+            }
+
+            if (selectedEmail != pendingResetEmail) {
+                try { googleSignInClient.signOut() } catch (_: Throwable) {}
+                isLoading = false
+                errorDialogText = "Selected Google account ($selectedEmail) does not match $pendingResetEmail. Please select $pendingResetEmail."
+                return@rememberLauncherForActivityResult
+            }
+
+            viewModel.completeForgotPasswordWithGoogleToken(
+                email = pendingResetEmail,
+                newPassword = pendingResetPassword,
+                idToken = idToken,
+                onSuccess = { message ->
+                    try { googleSignInClient.signOut() } catch (_: Throwable) {}
+                    isLoading = false
+                    Toast.makeText(context, "Password updated successfully!", Toast.LENGTH_LONG).show()
+                    successDialogText = message
+                },
+                onError = { error ->
+                    try { googleSignInClient.signOut() } catch (_: Throwable) {}
+                    isLoading = false
+                    errorDialogText = error
+                }
+            )
+        } catch (e: ApiException) {
+            isLoading = false
+            errorDialogText = "Google verification failed (code ${e.statusCode}). Please try again."
+        } catch (e: Throwable) {
+            isLoading = false
+            errorDialogText = "Google verification failed: ${e.localizedMessage ?: "Please try again."}"
+        }
+    }
+
+    fun launchGoogleVerification(targetEmail: String, targetPassword: String) {
+        pendingResetEmail = targetEmail.trim().lowercase()
+        pendingResetPassword = targetPassword
+        isLoading = true
+        try {
+            googleSignInClient.signOut().addOnCompleteListener {
+                try {
+                    googleVerifyLauncher.launch(googleSignInClient.signInIntent)
+                } catch (e: Throwable) {
+                    isLoading = false
+                    errorDialogText = "Could not open Google verification: ${e.localizedMessage ?: "Please try again."}"
+                }
+            }
+        } catch (e: Throwable) {
+            isLoading = false
+            errorDialogText = "Could not open Google verification: ${e.localizedMessage ?: "Please try again."}"
+        }
+    }
 
     // Soft Grey-Blue Gradient Background
     val backgroundGradient = Brush.verticalGradient(
@@ -101,7 +205,7 @@ fun ForgotPasswordScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        painter = painterResource(id = R.drawable.ic_yousnap_logo),
+                        painter = painterResource(id = R.drawable.ic_splash_logo),
                         contentDescription = "YouSnap Logo",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -299,31 +403,38 @@ fun ForgotPasswordScreen(
                     Button(
                         onClick = {
                             if (isLoading) return@Button
-                            val emailTrimmed = email.trim()
+                            val emailTrimmed = email.trim().lowercase()
                             val passTrimmed = newPassword.trim()
                             val confirmTrimmed = confirmNewPassword.trim()
 
                             if (emailTrimmed.isEmpty() || passTrimmed.isEmpty() || confirmTrimmed.isEmpty()) {
                                 errorDialogText = "Please fill in all fields!"
+                            } else if (!Patterns.EMAIL_ADDRESS.matcher(emailTrimmed).matches()) {
+                                errorDialogText = "Please enter a valid registered Gmail address!"
                             } else if (passTrimmed.length < 6) {
                                 errorDialogText = "Password must be at least 6 characters!"
                             } else if (passTrimmed != confirmTrimmed) {
                                 errorDialogText = "Password Mismatch!"
-                            } else {
+                            } else if (viewModel.isCurrentUserMatchingEmail(emailTrimmed)) {
                                 isLoading = true
                                 viewModel.resetPassword(
                                     email = emailTrimmed,
                                     newPassword = passTrimmed,
                                     onSuccess = { message ->
                                         isLoading = false
-                                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                                        viewModel.navigateBack()
+                                        Toast.makeText(context, "Password updated successfully!", Toast.LENGTH_LONG).show()
+                                        successDialogText = message
+                                    },
+                                    onReauthRequired = {
+                                        launchGoogleVerification(emailTrimmed, passTrimmed)
                                     },
                                     onError = { error ->
                                         isLoading = false
                                         errorDialogText = error
                                     }
                                 )
+                            } else {
+                                launchGoogleVerification(emailTrimmed, passTrimmed)
                             }
                         },
                         enabled = !isLoading,
@@ -404,6 +515,30 @@ fun ForgotPasswordScreen(
             confirmButton = {
                 TextButton(onClick = { errorDialogText = null }) {
                     Text("OK", fontWeight = FontWeight.Bold, color = Color(0xFF0F2C59))
+                }
+            },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = Color.White
+        )
+    }
+
+    // Render Success Confirmation Dialog
+    if (successDialogText != null) {
+        AlertDialog(
+            onDismissRequest = {
+                successDialogText = null
+                viewModel.navigateBack()
+            },
+            title = { Text("Password Updated", fontWeight = FontWeight.Bold, color = Color(0xFF1B8E42)) },
+            text = { Text(successDialogText ?: "", fontSize = 14.sp) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        successDialogText = null
+                        viewModel.navigateBack()
+                    }
+                ) {
+                    Text("Log In", fontWeight = FontWeight.Bold, color = Color(0xFF0F2C59))
                 }
             },
             shape = RoundedCornerShape(16.dp),

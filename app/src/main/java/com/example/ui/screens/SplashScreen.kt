@@ -79,7 +79,7 @@ fun SplashScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.ic_yousnap_logo),
+                    painter = painterResource(id = R.drawable.ic_splash_logo),
                     contentDescription = "YouSnap Logo",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
