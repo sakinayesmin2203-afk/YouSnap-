@@ -45,7 +45,8 @@ service cloud.firestore {
         data.get('reporterId', '') == request.auth.uid ||
         data.get('senderId', '') == request.auth.uid ||
         data.get('senderUid', '') == request.auth.uid ||
-        data.get('recipientUid', '') == request.auth.uid
+        data.get('recipientUid', '') == request.auth.uid ||
+        data.get('recipientId', '') == request.auth.uid
       );
     }
 
@@ -123,6 +124,17 @@ service cloud.firestore {
           && incoming().deviceName.size() <= 120
         );
         allow delete: if isAdmin() || (isSignedIn() && request.auth.uid == userId && isValidId(userId) && isValidId(sessionId));
+      }
+
+      // Per-user notifications subcollection (users/{uid}/notifications)
+      match /notifications/{notifId} {
+        allow get, list: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+        allow create, delete: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+        allow update: if isAdmin() || (
+          isSignedIn()
+          && request.auth.uid == userId
+          && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'read', 'isFollowingBack'])
+        );
       }
     }
 
@@ -324,9 +336,11 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
-    // --- 7. NOTIFICATIONS (Private Target User Read Only) ---
+    // --- 7. NOTIFICATIONS (Private Target User & Broadcast Read) ---
     match /notifications/{docId} {
-      allow read: if isAdmin() || isOwner(existing());
+      allow read: if isAdmin()
+        || isOwner(existing())
+        || (isSignedIn() && existing().get('type', '') == 'broadcast');
       allow create: if isAdmin() || (
         isSignedIn()
         && isValidId(docId)
@@ -334,9 +348,12 @@ service cloud.firestore {
       );
       allow update: if isAdmin() || (
         isSignedIn()
-        && isValidId(docId)
-        && existing().get('recipientUid', '') == request.auth.uid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'isFollowingBack'])
+        && (
+          existing().get('recipientUid', '') == request.auth.uid ||
+          existing().get('userId', '') == request.auth.uid ||
+          existing().get('recipientId', '') == request.auth.uid
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'read', 'isFollowingBack'])
       ) || (
         isSignedIn()
         && isValidId(docId)
@@ -345,8 +362,11 @@ service cloud.firestore {
       );
       allow delete: if isAdmin() || (
         isSignedIn()
-        && isValidId(docId)
-        && existing().get('recipientUid', '') == request.auth.uid
+        && (
+          existing().get('recipientUid', '') == request.auth.uid ||
+          existing().get('userId', '') == request.auth.uid ||
+          existing().get('recipientId', '') == request.auth.uid
+        )
       );
     }
 

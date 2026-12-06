@@ -103,14 +103,47 @@ class SupabaseRepository {
             val directAuthHeader = SupabaseStorageService.DIRECT_AUTHORIZATION_HEADER
             val encodedFilename = android.net.Uri.encode(filename, "/")
 
-            // Reserve final 2% until HTTP server confirms upload success
+            // Reserve final 12% until HTTP server confirms upload success
             val byteProgressWrapper: (Float) -> Unit = { byteFraction ->
-                onProgress((byteFraction * 0.98f).coerceIn(0f, 0.98f))
+                onProgress((byteFraction * 0.88f).coerceIn(0f, 0.88f))
+            }
+
+            fun validateSuccessBody(body: String): Pair<Boolean, String?> {
+                val trimmed = body.trim()
+                if (trimmed.startsWith("<!doctype", ignoreCase = true) ||
+                    trimmed.startsWith("<html", ignoreCase = true)
+                ) {
+                    return false to "Server returned an HTML error page instead of upload confirmation."
+                }
+                if (trimmed.startsWith("{")) {
+                    try {
+                        val json = org.json.JSONObject(trimmed)
+                        val err = json.optString("error", "").trim()
+                            .ifBlank { json.optString("message", "").takeIf { json.has("error") }?.trim().orEmpty() }
+                        if (err.isNotBlank()) {
+                            return false to err
+                        }
+                        val statusCodeInJson = json.optInt("statusCode", 0)
+                        if (statusCodeInJson >= 400) {
+                            return false to "Storage error (HTTP $statusCodeInJson): $trimmed"
+                        }
+                        val returnedUrl = listOf("publicUrl", "fileUrl", "url")
+                            .firstNotNullOfOrNull { key ->
+                                json.optString(key, "").trim().takeIf {
+                                    it.startsWith("https://", ignoreCase = true) ||
+                                        it.startsWith("http://", ignoreCase = true)
+                                }
+                            }
+                        return true to returnedUrl
+                    } catch (_: Exception) {}
+                }
+                return true to null
             }
 
             var isSuccess = false
             var responseCode = 0
             var responseBody = ""
+            var resolvedUploadedUrl: String? = null
 
             // 1. Direct Supabase Storage REST API Upload
             if (SupabaseStorageService.HAS_VALID_SUPABASE_KEY) {
@@ -128,9 +161,18 @@ class SupabaseRepository {
 
                 try {
                     client.newCall(requestBuilder.build()).execute().use { response ->
-                        isSuccess = response.isSuccessful
                         responseCode = response.code
                         responseBody = response.body?.string() ?: ""
+                        if (response.isSuccessful) {
+                            val (valid, detailOrUrl) = validateSuccessBody(responseBody)
+                            if (valid) {
+                                isSuccess = true
+                                resolvedUploadedUrl = detailOrUrl
+                            } else {
+                                responseCode = if (responseCode in 200..299) 502 else responseCode
+                                responseBody = detailOrUrl ?: responseBody
+                            }
+                        }
                     }
                 } catch (directEx: Exception) {
                     android.util.Log.e("SupabaseRepository", "Direct upload failed, trying fallback: ${directEx.message}")
@@ -172,7 +214,14 @@ class SupabaseRepository {
                                 responseCode = workerResponse.code
                                 responseBody = workerResponse.body?.string() ?: ""
                                 if (workerResponse.isSuccessful) {
-                                    isSuccess = true
+                                    val (valid, detailOrUrl) = validateSuccessBody(responseBody)
+                                    if (valid) {
+                                        isSuccess = true
+                                        resolvedUploadedUrl = detailOrUrl
+                                    } else {
+                                        responseCode = if (responseCode in 200..299) 502 else responseCode
+                                        responseBody = detailOrUrl ?: responseBody
+                                    }
                                 }
                             }
                             if (isSuccess || (responseCode != 401 && responseCode != 403)) {
@@ -180,17 +229,23 @@ class SupabaseRepository {
                             }
                         } catch (we: Exception) {
                             android.util.Log.e("SupabaseRepository", "Worker fallback failed: ${we.message}")
+                            responseCode = 0
+                            responseBody = we.localizedMessage ?: "Worker upload network error"
                             break
                         }
                     }
                 } else {
                     android.util.Log.w("SupabaseRepository", "Skipped Worker upload fallback: no authenticated Firebase user token")
+                    if (!SupabaseStorageService.HAS_VALID_SUPABASE_KEY) {
+                        responseCode = 401
+                        responseBody = "No authenticated Firebase user token for media upload."
+                    }
                 }
             }
 
             if (isSuccess) {
                 onProgress(1.0f)
-                val fullCdnUrl = CdnConfig.getFullMediaUrl(filename)
+                val fullCdnUrl = resolvedUploadedUrl?.takeIf { it.isNotBlank() } ?: CdnConfig.getFullMediaUrl(filename)
                 android.util.Log.d("SupabaseRepository", "Supabase Storage upload success: $fullCdnUrl (code: $responseCode)")
                 UploadResult(
                     isSuccess = true,
@@ -205,9 +260,11 @@ class SupabaseRepository {
                         "Supabase Storage 'YouSnap' bucket RLS policy is blocking uploads. Please allow INSERT/SELECT on 'YouSnap' bucket in Supabase."
                     responseBody.contains("Bucket not found", ignoreCase = true) ->
                         "Supabase Storage bucket 'YouSnap' not found."
-                    responseBody.contains("Invalid Compact JWS", ignoreCase = true) || responseCode == 401 ->
+                    responseBody.contains("Invalid Compact JWS", ignoreCase = true) ->
                         "Invalid Supabase API key. Check SUPABASE_API_KEY in Secrets."
-                    else -> "Supabase Storage upload failed (HTTP $responseCode: $responseBody)"
+                    responseCode == 0 ->
+                        responseBody.ifBlank { "Network error during media upload" }
+                    else -> "Storage upload failed (HTTP $responseCode: $responseBody)"
                 }
                 UploadResult(
                     isSuccess = false,

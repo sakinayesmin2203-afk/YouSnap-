@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,10 +32,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import com.example.ui.Toast
 import com.example.ui.YouSnapViewModel
 import com.example.ui.theme.WarmCreamBackground
 import com.example.ui.theme.WarmCreamTextPrimary
+import kotlinx.coroutines.launch
 
 data class GradientPreset(
     val name: String,
@@ -52,6 +53,19 @@ fun CreateScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+    val isB2Uploading by viewModel.isB2Uploading.collectAsState()
+    val b2UploadProgress by viewModel.b2UploadProgress.collectAsState()
+    val uploadStatusMessage by viewModel.uploadStatusMessage.collectAsState()
+    val uploadErrorMessage by viewModel.uploadErrorMessage.collectAsState()
+    var visibleUploadError by remember { mutableStateOf<String?>(null) }
+
+    BackHandler(enabled = isB2Uploading) {
+        coroutineScope.launch {
+            snackbarHostState.showSnackbar("Upload in progress, please wait...")
+        }
+    }
 
     // Active Tab Mode: "POST" (Unified Photo & Reel) and "STORY"
     var selectedTab by remember { mutableStateOf("POST") }
@@ -115,7 +129,9 @@ fun CreateScreen(
             detectedMediaType = if (isVideo) "reel" else "photo"
 
             val detectedLabel = if (detectedMediaType == "photo") "Photo" else "Reel Video"
-            Toast.makeText(context, "$detectedLabel selected!", Toast.LENGTH_SHORT).show()
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar("$detectedLabel selected!")
+            }
         }
     }
 
@@ -792,11 +808,6 @@ fun CreateScreen(
                 // -------------------------------------------------------------
                 // Live Upload Progress Indicator & Button
                 // -------------------------------------------------------------
-                val isB2Uploading by viewModel.isB2Uploading.collectAsState()
-                val b2UploadProgress by viewModel.b2UploadProgress.collectAsState()
-                val uploadStatusMessage by viewModel.uploadStatusMessage.collectAsState()
-                val uploadErrorMessage by viewModel.uploadErrorMessage.collectAsState()
-
                 val animatedProgress by animateFloatAsState(
                     targetValue = b2UploadProgress.coerceIn(0f, 1f),
                     animationSpec = tween(durationMillis = 150),
@@ -807,8 +818,52 @@ fun CreateScreen(
                 LaunchedEffect(uploadErrorMessage) {
                     val err = uploadErrorMessage
                     if (!err.isNullOrBlank()) {
-                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                        visibleUploadError = err
                         viewModel.clearUploadError()
+                    }
+                }
+
+                if (!visibleUploadError.isNullOrBlank()) {
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF2F2)),
+                        border = BorderStroke(1.dp, Color(0xFFD32F2F)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                            .testTag("upload_error_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = "Upload failed",
+                                tint = Color(0xFFD32F2F),
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = visibleUploadError.orEmpty(),
+                                color = Color(0xFF7F1D1D),
+                                fontSize = 13.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { visibleUploadError = null },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss error",
+                                    tint = Color(0xFF7F1D1D),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -874,11 +929,14 @@ fun CreateScreen(
 
                 Button(
                     onClick = {
+                        visibleUploadError = null
                         if (selectedTab == "STORY" && storySubMode == "TEXT_ONLY") {
                             // Text-Only Story Upload
                             val text = textOnlyStoryText.trim()
                             if (text.isEmpty()) {
-                                Toast.makeText(context, "Please enter some text for your story.", Toast.LENGTH_SHORT).show()
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar("Please enter some text for your story.")
+                                }
                                 return@Button
                             }
 
@@ -886,13 +944,22 @@ fun CreateScreen(
                                 text = text,
                                 gradientStart = selectedGradientPreset.startColorHex,
                                 gradientEnd = selectedGradientPreset.endColorHex,
-                                onComplete = { onClose() }
+                                onComplete = {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Story uploaded!",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                    onClose()
+                                }
                             )
                         } else {
                             // Media Upload (Post or Media Story)
                             val uri = pickedMediaUri
                             if (uri == null) {
-                                Toast.makeText(context, "Please select a photo or video from gallery first.", Toast.LENGTH_SHORT).show()
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar("Please select a photo or video from gallery first.")
+                                }
                                 return@Button
                             }
 
@@ -907,7 +974,14 @@ fun CreateScreen(
                                 gradientStart = "#E59424",
                                 gradientEnd = "#C48B5E",
                                 isStory = (selectedTab == "STORY"),
-                                onComplete = { onClose() }
+                                onComplete = {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Uploaded successfully!",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                    onClose()
+                                }
                             )
                         }
                     },
@@ -946,6 +1020,45 @@ fun CreateScreen(
 
                 Spacer(modifier = Modifier.height(24.dp))
             }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(bottom = 12.dp)
+        )
+
+        val dialogErr = visibleUploadError
+        if (!dialogErr.isNullOrBlank()) {
+            AlertDialog(
+                onDismissRequest = { visibleUploadError = null },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = null,
+                        tint = Color(0xFFD32F2F)
+                    )
+                },
+                title = {
+                    Text(
+                        text = "Upload Failed",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(text = dialogErr)
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { visibleUploadError = null },
+                        modifier = Modifier.testTag("upload_error_ok_button")
+                    ) {
+                        Text("OK", fontWeight = FontWeight.Bold)
+                    }
+                }
+            )
         }
     }
 }

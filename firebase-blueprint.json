@@ -154,11 +154,15 @@
     },
     "Notification": {
       "title": "Notification",
-      "description": "Activity notification targeted to a recipient user",
+      "description": "Activity and admin/broadcast notification targeted to a user",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "type": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "userId": { "type": "string" },
+        "recipientId": { "type": "string" },
         "senderUid": { "type": "string" },
         "senderUsername": { "type": "string" },
         "recipientUid": { "type": "string" },
@@ -166,10 +170,11 @@
         "detail": { "type": "string" },
         "isFollowingBack": { "type": "boolean" },
         "isRead": { "type": "boolean" },
+        "read": { "type": "boolean" },
         "timestamp": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["type", "senderUid", "isRead", "timestamp"]
+      "required": ["type"]
     },
     "MonetizationRequest": {
       "title": "MonetizationRequest",

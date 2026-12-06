@@ -465,3 +465,68 @@ test("Follows, comments, reels_comments, notifications, support_tickets, and ad_
     })
   );
 });
+
+test("Admin admin_message and broadcast notifications can be read via userId/recipientId/broadcast/subcollection and marked read", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const adminDb = adminContext().firestore();
+
+  await assertSucceeds(
+    adminDb.collection("notifications").doc("admin_msg_alice").set({
+      userId: ALICE_UID,
+      recipientId: ALICE_UID,
+      title: "Policy Update",
+      message: "Your payout settings were verified.",
+      type: "admin_message",
+      isRead: false,
+      read: false,
+      createdAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  await assertSucceeds(
+    adminDb.collection("notifications").doc("broadcast_global_1").set({
+      userId: "all",
+      title: "Maintenance Notice",
+      message: "New creator features are live.",
+      type: "broadcast",
+      isRead: false,
+      read: false,
+      createdAt: new Date(Date.now() - 500),
+    })
+  );
+
+  await assertSucceeds(
+    adminDb.collection("users").doc(ALICE_UID).collection("notifications").doc("sub_msg_1").set({
+      userId: ALICE_UID,
+      title: "Welcome",
+      message: "Welcome to YouSnap!",
+      type: "admin_message",
+      isRead: false,
+      read: false,
+      createdAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Alice reads via userId, recipientId, type==broadcast, and subcollection
+  await assertSucceeds(aliceDb.collection("notifications").where("userId", "==", ALICE_UID).get());
+  await assertSucceeds(aliceDb.collection("notifications").where("recipientId", "==", ALICE_UID).get());
+  await assertSucceeds(aliceDb.collection("notifications").where("type", "==", "broadcast").get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("notifications").get());
+
+  // Bob cannot read or update Alice's private admin_message or subcollection
+  await assertFails(bobDb.collection("notifications").doc("admin_msg_alice").get());
+  await assertFails(bobDb.collection("notifications").doc("admin_msg_alice").update({ isRead: true, read: true }));
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("notifications").get());
+
+  // Alice can mark both isRead: true and read: true on her admin_message and subcollection item
+  await assertSucceeds(
+    aliceDb.collection("notifications").doc("admin_msg_alice").update({ isRead: true, read: true })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("sub_msg_1").update({
+      isRead: true,
+      read: true,
+    })
+  );
+});

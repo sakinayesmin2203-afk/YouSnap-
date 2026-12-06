@@ -222,8 +222,16 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     private var latestMonetizationRequestDocs: List<DocumentSnapshot> = emptyList()
 
     private var notifUidListener: ListenerRegistration? = null
+    private var notifUserIdListener: ListenerRegistration? = null
+    private var notifRecipientIdListener: ListenerRegistration? = null
+    private var notifBroadcastListener: ListenerRegistration? = null
+    private var notifUserSubcolListener: ListenerRegistration? = null
     private var notifUsernameListener: ListenerRegistration? = null
     private val notifDocsByUid = java.util.concurrent.ConcurrentHashMap<String, NotificationEntity>()
+    private val notifDocsByUserId = java.util.concurrent.ConcurrentHashMap<String, NotificationEntity>()
+    private val notifDocsByRecipientId = java.util.concurrent.ConcurrentHashMap<String, NotificationEntity>()
+    private val notifDocsByBroadcast = java.util.concurrent.ConcurrentHashMap<String, NotificationEntity>()
+    private val notifDocsByUserSubcol = java.util.concurrent.ConcurrentHashMap<String, NotificationEntity>()
     private val notifDocsByUsername = java.util.concurrent.ConcurrentHashMap<String, NotificationEntity>()
     private val displayedSystemNotifIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val appLaunchTimestampMs = System.currentTimeMillis()
@@ -895,6 +903,49 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         saveProfileToPrefs(resolvedProfile, uid)
                         loadProfileVisitsFromPrefs()
                         recalculateCreatorStats()
+
+                        val currentAuthUid = auth.currentUser?.uid
+                        if (currentAuthUid == uid &&
+                            (doc.getString("uid").isNullOrBlank() || doc.getString("userId").isNullOrBlank())
+                        ) {
+                            db.collection("users").document(uid)
+                                .set(mapOf("uid" to uid, "userId" to uid), SetOptions.merge())
+                        }
+                    }
+                } else {
+                    val currentAuthUid = auth.currentUser?.uid
+                    if (currentAuthUid == uid &&
+                        !isPasswordResetInProgress &&
+                        !isHandlingAccountDeletion &&
+                        !isAccountCreationInProgress &&
+                        !prefs.getBoolean("pending_logout_signout", false)
+                    ) {
+                        val baseProfile = _profileState.value.let { current ->
+                            val authEmail = auth.currentUser?.email?.trim()?.lowercase().orEmpty()
+                            val authName = auth.currentUser?.displayName?.trim().orEmpty()
+                            val resolvedEmail = current.email.ifBlank { authEmail }
+                            val fallbackUsername = resolvedEmail.substringBefore("@").lowercase()
+                                .replace(Regex("[^a-z0-9_]"), "")
+                                .ifEmpty { "user" }
+                                .take(50)
+                            current.copy(
+                                id = if (current.id == 0 || current.id == 1) uid.hashCode() else current.id,
+                                name = current.name.takeIf { it.isNotBlank() && it != "User" }
+                                    ?: authName.ifBlank { fallbackUsername },
+                                username = current.username.takeIf { it.isNotBlank() && it != "user" }
+                                    ?: fallbackUsername,
+                                email = resolvedEmail
+                            )
+                        }
+                        db.collection("users").document(uid)
+                            .set(buildUserDocMap(baseProfile, uid), SetOptions.merge())
+                            .addOnSuccessListener {
+                                _profileState.value = baseProfile
+                                saveProfileToPrefs(baseProfile, uid)
+                            }
+                            .addOnFailureListener { e ->
+                                android.util.Log.w("YouSnapViewModel", "Create users/{uid} notice: ${e.message}")
+                            }
                     }
                 }
             }
@@ -1407,6 +1458,173 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
     }
 
+    private suspend fun prepareUploadPhotoFile(mediaUri: Uri, destFile: File): File? = withContext(Dispatchers.IO) {
+        try {
+            val rawBytes = if (mediaUri.scheme.equals("file", ignoreCase = true) && !mediaUri.path.isNullOrBlank()) {
+                File(mediaUri.path!!).takeIf { it.exists() }?.readBytes()
+            } else {
+                app.contentResolver.openInputStream(mediaUri)?.use { it.readBytes() }
+            } ?: return@withContext null
+
+            if (rawBytes.isEmpty()) return@withContext null
+
+            val decodedBitmap: Bitmap? = try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                    val source = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(rawBytes))
+                    android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        val maxSide = maxOf(w, h)
+                        if (maxSide > 1920 && maxSide > 0) {
+                            val scale = 1920f / maxSide.toFloat()
+                            decoder.setTargetSize(
+                                (w * scale).toInt().coerceAtLeast(1),
+                                (h * scale).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
+                } else {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                    var sampleSize = 1
+                    val maxDim = 1920
+                    while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
+                        sampleSize *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                    val rawBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
+                    if (rawBmp != null) {
+                        val orientation = try {
+                            java.io.ByteArrayInputStream(rawBytes).use { exifIn ->
+                                android.media.ExifInterface(exifIn).getAttributeInt(
+                                    android.media.ExifInterface.TAG_ORIENTATION,
+                                    android.media.ExifInterface.ORIENTATION_NORMAL
+                                )
+                            }
+                        } catch (_: Throwable) {
+                            android.media.ExifInterface.ORIENTATION_NORMAL
+                        }
+                        val degrees = when (orientation) {
+                            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                            else -> 0f
+                        }
+                        if (degrees != 0f) {
+                            val matrix = android.graphics.Matrix().apply { postRotate(degrees) }
+                            val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
+                            if (rotated !== rawBmp) rawBmp.recycle()
+                            rotated
+                        } else {
+                            rawBmp
+                        }
+                    } else null
+                }
+            } catch (e: Throwable) {
+                android.util.Log.w("YouSnapViewModel", "Photo bitmap normalize skipped: ${e.message}")
+                null
+            }
+
+            if (decodedBitmap != null) {
+                val opaqueBitmap = if (decodedBitmap.hasAlpha()) {
+                    val bg = Bitmap.createBitmap(decodedBitmap.width, decodedBitmap.height, Bitmap.Config.ARGB_8888)
+                    val canvas = android.graphics.Canvas(bg)
+                    canvas.drawColor(android.graphics.Color.WHITE)
+                    canvas.drawBitmap(decodedBitmap, 0f, 0f, null)
+                    decodedBitmap.recycle()
+                    bg
+                } else {
+                    decodedBitmap
+                }
+                FileOutputStream(destFile).use { out ->
+                    opaqueBitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                }
+                opaqueBitmap.recycle()
+            } else {
+                destFile.writeBytes(rawBytes)
+            }
+
+            destFile.takeIf { it.exists() && it.length() > 0L }
+        } catch (e: Exception) {
+            android.util.Log.e("YouSnapViewModel", "prepareUploadPhotoFile error: ${e.message}")
+            null
+        }
+    }
+
+    private suspend fun uploadMediaFileToFirebaseStorage(
+        file: File,
+        uid: String,
+        filename: String,
+        contentType: String,
+        isVideo: Boolean,
+        isStory: Boolean,
+        onProgress: (Float) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() <= 0L) {
+            return@withContext Result.failure(IllegalArgumentException("Media file is missing or empty."))
+        }
+        val safeUid = uid.replace(Regex("[^a-zA-Z0-9_-]"), "").ifEmpty { "user" }.take(64)
+        val folder = if (isStory) "stories" else "uploads"
+        val metadata = StorageMetadata.Builder()
+            .setContentType(contentType)
+            .build()
+        val timeoutMs = if (isVideo) 180_000L else 60_000L
+
+        suspend fun tryBucket(storage: FirebaseStorage): Result<String> {
+            return try {
+                val storageRef = storage.reference.child("$folder/$safeUid/$filename")
+                val uploadTask = storageRef.putFile(Uri.fromFile(file), metadata)
+                uploadTask.addOnProgressListener { snap ->
+                    val total = snap.totalByteCount
+                    if (total > 0L) {
+                        val frac = (snap.bytesTransferred.toDouble() / total.toDouble()).toFloat()
+                        onProgress((frac * 0.92f).coerceIn(0f, 0.92f))
+                    }
+                }
+                val downloadUrl = withTimeoutOrNull(timeoutMs) {
+                    val snap = awaitTask(uploadTask)
+                    val targetRef = snap.metadata?.reference ?: storageRef
+                    awaitTask(targetRef.downloadUrl).toString().trim()
+                } ?: return Result.failure(Exception("Cloud upload timed out. Please check your internet connection."))
+
+                if (!downloadUrl.startsWith("https://", ignoreCase = true) &&
+                    !downloadUrl.startsWith("http://", ignoreCase = true)
+                ) {
+                    Result.failure(Exception("Storage returned an invalid download URL."))
+                } else {
+                    onProgress(1.0f)
+                    Result.success(downloadUrl)
+                }
+            } catch (e: StorageException) {
+                Result.failure(e)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+        val primaryResult = tryBucket(FirebaseStorage.getInstance())
+        if (primaryResult.isSuccess) return@withContext primaryResult
+
+        val primaryErr = primaryResult.exceptionOrNull()
+        val primaryCode = (primaryErr as? StorageException)?.errorCode
+        if (primaryCode == StorageException.ERROR_OBJECT_NOT_FOUND ||
+            primaryCode == StorageException.ERROR_BUCKET_NOT_FOUND ||
+            primaryCode == StorageException.ERROR_PROJECT_NOT_FOUND
+        ) {
+            val appspotResult = try {
+                val projectId = com.google.firebase.FirebaseApp.getInstance().options.projectId
+                    ?.takeIf { it.isNotBlank() } ?: "yousnap-app"
+                tryBucket(FirebaseStorage.getInstance("gs://$projectId.appspot.com"))
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (appspotResult.isSuccess) return@withContext appspotResult
+        }
+
+        Result.failure(primaryErr ?: Exception("Firebase Storage upload failed."))
+    }
+
     fun uploadMedia(
         mediaUri: Uri,
         mediaType: String,
@@ -1419,6 +1637,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         onComplete: () -> Unit
     ) {
         if (isB2Uploading.value) return
+
+        val currentFirebaseUser = try {
+            auth.currentUser
+        } catch (_: Throwable) {
+            null
+        }
+        val verifiedAuthUid = currentFirebaseUser?.uid?.trim().orEmpty()
+        if (verifiedAuthUid.isBlank()) {
+            uploadErrorMessage.value = "Your session expired or you are not signed in. Please log in again before uploading."
+            isB2Uploading.value = false
+            b2UploadProgress.value = 0f
+            return
+        }
 
         isB2Uploading.value = true
         b2UploadProgress.value = 0f
@@ -1438,7 +1669,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val contentType = if (isVideo) "video/mp4" else "image/jpeg"
 
             try {
-                // Stage 1: Prepare / Compress Video (0% -> 40% for videos, 0% -> 5% for photos)
+                // Stage 1: Prepare / Compress Video (0% -> 40% for videos, 0% -> 8% for photos)
                 if (isVideo) {
                     var compressionFailed = false
                     VideoCompressor.compressVideoFlow(
@@ -1464,7 +1695,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         uploadStatusMessage.value = "Preparing video..."
                         fileToUpload = withContext(Dispatchers.IO) {
                             val fallbackFile = File(app.cacheDir, filename)
-                            app.contentResolver.openInputStream(mediaUri)?.use { input ->
+                            val stream = if (mediaUri.scheme.equals("file", ignoreCase = true) && !mediaUri.path.isNullOrBlank()) {
+                                File(mediaUri.path!!).takeIf { it.exists() }?.inputStream()
+                            } else {
+                                app.contentResolver.openInputStream(mediaUri)
+                            }
+                            stream?.use { input ->
                                 fallbackFile.outputStream().use { output -> input.copyTo(output) }
                             }
                             fallbackFile
@@ -1472,14 +1708,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         b2UploadProgress.value = 0.40f
                     }
                 } else {
-                    fileToUpload = withContext(Dispatchers.IO) {
-                        val photoFile = File(app.cacheDir, filename)
-                        app.contentResolver.openInputStream(mediaUri)?.use { input ->
-                            photoFile.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        photoFile
-                    }
-                    b2UploadProgress.value = 0.05f
+                    fileToUpload = prepareUploadPhotoFile(mediaUri, File(app.cacheDir, filename))
+                    b2UploadProgress.value = 0.08f
                 }
 
                 val targetFile = fileToUpload
@@ -1499,10 +1729,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     ""
                 }
 
-                // Stage 2: Live Byte-by-Byte Supabase Storage Upload via Flow
-                // Videos: 40% -> 95% | Photos: 5% -> 95%
-                val uploadStart = if (isVideo) 0.40f else 0.05f
-                val uploadRange = 0.95f - uploadStart
+                // Stage 2: Upload Media File (Videos: 40% -> 90% | Photos: 8% -> 90%)
+                val uploadStart = if (isVideo) 0.40f else 0.08f
+                val uploadRange = 0.90f - uploadStart
                 uploadStatusMessage.value = when {
                     isStory && isVideo -> "Uploading story video..."
                     isStory -> "Uploading story photo..."
@@ -1519,7 +1748,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     when (transferState) {
                         is UploadTransferState.Progress -> {
                             b2UploadProgress.value = (uploadStart + (transferState.fraction * uploadRange))
-                                .coerceIn(uploadStart, 0.95f)
+                                .coerceIn(uploadStart, 0.90f)
                         }
                         is UploadTransferState.Completed -> {
                             uploadResult = transferState.result
@@ -1527,27 +1756,63 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
-                val finalResult = uploadResult
-                if (finalResult == null || !finalResult.isSuccess || finalResult.fileUrl.isNullOrEmpty()) {
-                    uploadErrorMessage.value = finalResult?.errorMessage ?: "Media upload failed. Please check internet and retry."
+                var finalUrl = uploadResult?.takeIf { it.isSuccess && !it.fileUrl.isNullOrBlank() }?.fileUrl
+                var storageFailureDetail = uploadResult?.errorMessage
+
+                // Automatic Firebase Storage fallback if Supabase/Worker upload failed
+                if (finalUrl.isNullOrBlank()) {
+                    android.util.Log.w(
+                        "YouSnapViewModel",
+                        "Primary media upload failed (${storageFailureDetail ?: "unknown"}); attempting Firebase Storage fallback..."
+                    )
+                    uploadStatusMessage.value = "Uploading via cloud backup..."
+                    b2UploadProgress.value = uploadStart
+                    val fbStorageResult = uploadMediaFileToFirebaseStorage(
+                        file = targetFile,
+                        uid = verifiedAuthUid,
+                        filename = filename,
+                        contentType = contentType,
+                        isVideo = isVideo,
+                        isStory = isStory,
+                        onProgress = { frac ->
+                            b2UploadProgress.value = (uploadStart + (frac * uploadRange))
+                                .coerceIn(uploadStart, 0.90f)
+                        }
+                    )
+                    if (fbStorageResult.isSuccess) {
+                        finalUrl = fbStorageResult.getOrNull()
+                    } else {
+                        val fbMsg = fbStorageResult.exceptionOrNull()?.localizedMessage
+                        storageFailureDetail = listOfNotNull(
+                            storageFailureDetail?.takeIf { it.isNotBlank() && !it.contains("SUPABASE_API_KEY", ignoreCase = true) },
+                            fbMsg?.takeIf { it.isNotBlank() }
+                        ).firstOrNull()
+                            ?: storageFailureDetail
+                            ?: "Media upload failed. Please check internet and retry."
+                    }
+                }
+
+                val confirmedMediaUrl = finalUrl
+                if (confirmedMediaUrl.isNullOrBlank()) {
+                    uploadErrorMessage.value = storageFailureDetail ?: "Media upload failed. Please check internet and retry."
                     isB2Uploading.value = false
                     b2UploadProgress.value = 0f
                     return@launch
                 }
 
-                val finalUrl = finalResult.fileUrl
-                recentlyUploadedUrls[finalUrl] = System.currentTimeMillis()
-                b2UploadProgress.value = 0.95f
+                recentlyUploadedUrls[confirmedMediaUrl] = System.currentTimeMillis()
+                b2UploadProgress.value = 0.92f
 
-                // Stage 3: Save Metadata Locally & Sync Directly to Firestore (95% -> 100%)
+                // Stage 3: Sync Metadata to Firestore FIRST (92% -> 100%)
                 val profile = profileState.value
-                val creatorUid = resolveUploadUserId(safeOwner)
+                val creatorUid = verifiedAuthUid
                 val displayName = profile.name.ifBlank { ownerUsername }
                 val creatorAvatar = resolveCurrentUserRemotePhotoUrl()
                 val resolvedCategory = if (isVideo) category.ifBlank { "Entertainment" } else category.ifBlank { "Photo" }
                 val resolvedAudioTitle = songTitle.ifBlank { "Original Audio" }
-                val firestoreDocId = when {
-                    isStory -> ownerUsername
+                val validStoryIdRegex = Regex("^[a-zA-Z0-9_\\-.@ ]{1,128}$")
+                var firestoreDocId = when {
+                    isStory -> if (validStoryIdRegex.matches(ownerUsername)) ownerUsername else "story_${creatorUid}"
                     !isVideo -> "post_${safeOwner}_${timestamp}"
                     else -> "reel_${safeOwner}_${timestamp}"
                 }
@@ -1558,25 +1823,138 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 uploadStatusMessage.value = when {
-                    isStory -> "Saving story to Firestore..."
-                    isVideo -> "Saving reel to Firestore..."
-                    else -> "Saving post to Firestore..."
+                    isStory -> "Publishing story..."
+                    isVideo -> "Publishing reel..."
+                    else -> "Publishing post..."
                 }
-                b2UploadProgress.value = 0.96f
-                val inFlightKey = "$targetCollection/$firestoreDocId"
-                inFlightUploadDocKeys[inFlightKey] = System.currentTimeMillis()
+                b2UploadProgress.value = 0.95f
 
-                val itemShareLink = when {
+                var itemShareLink = when {
                     isStory -> ""
                     !isVideo -> DeepLinkHelper.buildPostUrl(firestoreDocId)
                     else -> DeepLinkHelper.buildReelUrl(firestoreDocId)
                 }
 
+                fun buildFirestorePayload(docId: String, shareUrl: String): Map<String, Any> = when {
+                    isStory -> mapOf(
+                        "storyId" to timestamp.toString(),
+                        "firestoreDocId" to docId,
+                        "userId" to creatorUid,
+                        "creatorUid" to creatorUid,
+                        "username" to ownerUsername,
+                        "ownerUsername" to ownerUsername,
+                        "name" to displayName,
+                        "creatorAvatar" to creatorAvatar,
+                        "photoURL" to creatorAvatar,
+                        "mediaUrl" to confirmedMediaUrl,
+                        "mediaType" to if (isVideo) "video" else "image",
+                        "caption" to caption,
+                        "timestamp" to timestamp,
+                        "viewerIds" to emptyList<String>(),
+                        "viewsCount" to 0,
+                        "likes" to emptyList<String>(),
+                        "bgGradientStart" to gradientStart,
+                        "bgGradientEnd" to gradientEnd,
+                        "status" to "Active",
+                        "isBanned" to false,
+                        "isSuspended" to false,
+                        "isBlocked" to false,
+                        "isViral" to false,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                    !isVideo -> mapOf(
+                        "id" to timestamp.toString(),
+                        "firestoreDocId" to docId,
+                        "shareLink" to shareUrl,
+                        "type" to "photo",
+                        "userId" to creatorUid,
+                        "creatorUid" to creatorUid,
+                        "username" to ownerUsername,
+                        "name" to displayName,
+                        "creatorAvatar" to creatorAvatar,
+                        "photoURL" to creatorAvatar,
+                        "imageUrl" to confirmedMediaUrl,
+                        "mediaUrl" to confirmedMediaUrl,
+                        "caption" to caption,
+                        "title" to caption,
+                        "category" to resolvedCategory,
+                        "timestamp" to timestamp,
+                        "likesCount" to 0,
+                        "commentsCount" to 0,
+                        "sharesCount" to 0,
+                        "likedBy" to emptyList<String>(),
+                        "status" to "Active",
+                        "isBanned" to false,
+                        "isSuspended" to false,
+                        "isBlocked" to false,
+                        "isViral" to false,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                    else -> mapOf(
+                        "id" to timestamp.toString(),
+                        "reelIntId" to timestamp.toInt(),
+                        "firestoreDocId" to docId,
+                        "shareLink" to shareUrl,
+                        "type" to "reel",
+                        "userId" to creatorUid,
+                        "creatorUid" to creatorUid,
+                        "username" to ownerUsername,
+                        "name" to displayName,
+                        "creatorAvatar" to creatorAvatar,
+                        "photoURL" to creatorAvatar,
+                        "mediaUrl" to confirmedMediaUrl,
+                        "thumbnailUrl" to "",
+                        "audioTitle" to resolvedAudioTitle,
+                        "category" to resolvedCategory,
+                        "caption" to caption,
+                        "timestamp" to timestamp,
+                        "likesCount" to 0,
+                        "commentsCount" to 0,
+                        "sharesCount" to 0,
+                        "viewsCount" to 0,
+                        "likedBy" to emptyList<String>(),
+                        "bgGradientStart" to gradientStart,
+                        "bgGradientEnd" to gradientEnd,
+                        "status" to "Active",
+                        "isBanned" to false,
+                        "isSuspended" to false,
+                        "isBlocked" to false,
+                        "isViral" to false,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                }
+
+                var syncOutcome = syncDocumentToFirestoreDetailed(
+                    collection = targetCollection,
+                    docId = firestoreDocId,
+                    data = buildFirestorePayload(firestoreDocId, itemShareLink)
+                )
+
+                // If stories/{ownerUsername} collided with an older doc owned by a different UID, write to stories/story_{uid}
+                if (isStory && !syncOutcome.synced && syncOutcome.isPermanentError && firestoreDocId != "story_${creatorUid}") {
+                    firestoreDocId = "story_${creatorUid}"
+                    syncOutcome = syncDocumentToFirestoreDetailed(
+                        collection = targetCollection,
+                        docId = firestoreDocId,
+                        data = buildFirestorePayload(firestoreDocId, itemShareLink)
+                    )
+                }
+
+                if (!syncOutcome.synced) {
+                    recentlyUploadedUrls.remove(confirmedMediaUrl)
+                    uploadErrorMessage.value = syncOutcome.errorDetail
+                        ?: "Upload failed while saving post to database. Please check your connection and try again."
+                    isB2Uploading.value = false
+                    b2UploadProgress.value = 0f
+                    return@launch
+                }
+
+                // Confirmed saved on server -> Update local state & feeds
                 if (isStory) {
                     val newStory = StoryModel(
                         storyId = timestamp.toString(),
                         ownerUsername = ownerUsername,
-                        mediaUrl = finalUrl,
+                        mediaUrl = confirmedMediaUrl,
                         mediaType = if (isVideo) "video" else "image",
                         caption = caption,
                         bgGradientStart = gradientStart,
@@ -1592,7 +1970,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     val newPhoto = FullScreenPhotoData(
                         id = timestamp.toString(),
                         title = caption,
-                        imageUrl = finalUrl,
+                        imageUrl = confirmedMediaUrl,
                         creatorName = displayName,
                         creatorUsername = ownerUsername,
                         creatorAvatar = creatorAvatar,
@@ -1613,7 +1991,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         creatorUsername = ownerUsername,
                         creatorProfilePic = creatorAvatar,
                         creatorUid = creatorUid,
-                        mediaUrl = finalUrl,
+                        mediaUrl = confirmedMediaUrl,
                         thumbnailUrl = localThumbPath,
                         caption = caption,
                         audioTitle = resolvedAudioTitle,
@@ -1625,7 +2003,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         bgGradientEnd = gradientEnd
                     )
                     _reelsState.value = listOf(newReel) + _reelsState.value
-                    reelFirestoreDocIdByMediaUrl[finalUrl] = firestoreDocId
+                    reelFirestoreDocIdByMediaUrl[confirmedMediaUrl] = firestoreDocId
                     reelFirestoreDocIdByTimestamp[timestamp] = firestoreDocId
                     reelFirestoreDocIdById[newReel.id] = firestoreDocId
                     reelShareLinkByKey[firestoreDocId] = itemShareLink
@@ -1634,101 +2012,13 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
                 recalculateCreatorStats()
 
-                val basePayload: Map<String, Any> = when {
-                    isStory -> mapOf(
-                        "storyId" to timestamp.toString(),
-                        "firestoreDocId" to firestoreDocId,
-                        "userId" to creatorUid,
-                        "creatorUid" to creatorUid,
-                        "username" to ownerUsername,
-                        "ownerUsername" to ownerUsername,
-                        "name" to displayName,
-                        "creatorAvatar" to creatorAvatar,
-                        "photoURL" to creatorAvatar,
-                        "mediaUrl" to finalUrl,
-                        "mediaType" to if (isVideo) "video" else "image",
-                        "caption" to caption,
-                        "timestamp" to timestamp,
-                        "viewerIds" to emptyList<String>(),
-                        "viewsCount" to 0,
-                        "likes" to emptyList<String>(),
-                        "bgGradientStart" to gradientStart,
-                        "bgGradientEnd" to gradientEnd
-                    )
-                    !isVideo -> mapOf(
-                        "id" to timestamp.toString(),
-                        "firestoreDocId" to firestoreDocId,
-                        "shareLink" to itemShareLink,
-                        "type" to "photo",
-                        "userId" to creatorUid,
-                        "creatorUid" to creatorUid,
-                        "username" to ownerUsername,
-                        "name" to displayName,
-                        "creatorAvatar" to creatorAvatar,
-                        "photoURL" to creatorAvatar,
-                        "imageUrl" to finalUrl,
-                        "mediaUrl" to finalUrl,
-                        "caption" to caption,
-                        "title" to caption,
-                        "category" to resolvedCategory,
-                        "timestamp" to timestamp,
-                        "likesCount" to 0,
-                        "commentsCount" to 0,
-                        "sharesCount" to 0,
-                        "likedBy" to emptyList<String>()
-                    )
-                    else -> mapOf(
-                        "id" to timestamp.toString(),
-                        "reelIntId" to timestamp.toInt(),
-                        "firestoreDocId" to firestoreDocId,
-                        "shareLink" to itemShareLink,
-                        "type" to "reel",
-                        "userId" to creatorUid,
-                        "creatorUid" to creatorUid,
-                        "username" to ownerUsername,
-                        "name" to displayName,
-                        "creatorAvatar" to creatorAvatar,
-                        "photoURL" to creatorAvatar,
-                        "mediaUrl" to finalUrl,
-                        "thumbnailUrl" to "",
-                        "audioTitle" to resolvedAudioTitle,
-                        "category" to resolvedCategory,
-                        "caption" to caption,
-                        "timestamp" to timestamp,
-                        "likesCount" to 0,
-                        "commentsCount" to 0,
-                        "sharesCount" to 0,
-                        "viewsCount" to 0,
-                        "likedBy" to emptyList<String>(),
-                        "bgGradientStart" to gradientStart,
-                        "bgGradientEnd" to gradientEnd
-                    )
-                }
-
-                val firestorePayload = basePayload + ("createdAt" to FieldValue.serverTimestamp())
-                val firestoreSynced = try {
-                    syncDocumentToFirestoreWithRetry(
-                        collection = targetCollection,
-                        docId = firestoreDocId,
-                        data = firestorePayload
-                    )
-                } finally {
-                    // Keep short protection only if write failed (saved in pending_firestore_docs)
-                    inFlightUploadDocKeys.remove(inFlightKey)
-                }
-                if (!firestoreSynced) {
-                    savePendingFirestoreDoc(targetCollection, firestoreDocId, basePayload)
-                }
-
                 b2UploadProgress.value = 1.0f
                 uploadStatusMessage.value = "Upload complete!"
                 delay(250L)
 
                 isB2Uploading.value = false
                 b2UploadProgress.value = 0f
-                if (firestoreSynced) {
-                    refreshHomeFeed(showIndicator = false)
-                }
+                refreshHomeFeed(showIndicator = false)
                 onComplete()
             } catch (e: Exception) {
                 android.util.Log.e("YouSnapViewModel", "Upload pipeline error: ${e.message}")
@@ -1741,17 +2031,24 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun syncDocumentToFirestoreWithRetry(
+    private data class FirestoreSyncOutcome(
+        val synced: Boolean,
+        val isPermanentError: Boolean = false,
+        val errorDetail: String? = null
+    )
+
+    private suspend fun syncDocumentToFirestoreDetailed(
         collection: String,
         docId: String,
         data: Map<String, Any>,
         maxAttempts: Int = 3
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): FirestoreSyncOutcome = withContext(Dispatchers.IO) {
         try {
             db.enableNetwork()
         } catch (_: Exception) {}
 
         var lastError: Throwable? = null
+        var isPermanent = false
         for (attempt in 1..maxAttempts) {
             try {
                 val writeConfirmed = withTimeoutOrNull(25_000L) {
@@ -1762,7 +2059,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 if (writeConfirmed) {
                     removePendingFirestoreDoc(collection, docId)
                     android.util.Log.d("YouSnapViewModel", "Firestore sync confirmed: $collection/$docId (attempt $attempt)")
-                    return@withContext true
+                    return@withContext FirestoreSyncOutcome(synced = true)
                 } else {
                     android.util.Log.w("YouSnapViewModel", "Firestore write timed out waiting for server ack: $collection/$docId (attempt $attempt/$maxAttempts)")
                 }
@@ -1776,6 +2073,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ||
                     e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.INVALID_ARGUMENT
                 ) {
+                    isPermanent = true
                     break
                 }
             } catch (e: Exception) {
@@ -1789,12 +2087,30 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 delay(attempt * 800L)
             }
         }
+        val readableDetail = when (val err = lastError) {
+            is com.google.firebase.firestore.FirebaseFirestoreException -> when (err.code) {
+                com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+                    "Your login session expired. Please sign in again and retry."
+                com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                    "Permission denied while saving post (${err.localizedMessage ?: docId}). Please check your account status or re-login."
+                else -> err.localizedMessage ?: "Database error (${err.code.name})"
+            }
+            null -> "Connection timed out while saving post. Please check your internet and retry."
+            else -> err.localizedMessage ?: "Failed to save post to server."
+        }
         android.util.Log.e(
             "YouSnapViewModel",
-            "Firestore write queued/pending for retry [$collection/$docId]: ${lastError?.message ?: "timeout"}"
+            "Firestore write failed [$collection/$docId] permanent=$isPermanent: $readableDetail"
         )
-        false
+        FirestoreSyncOutcome(synced = false, isPermanentError = isPermanent, errorDetail = readableDetail)
     }
+
+    private suspend fun syncDocumentToFirestoreWithRetry(
+        collection: String,
+        docId: String,
+        data: Map<String, Any>,
+        maxAttempts: Int = 3
+    ): Boolean = syncDocumentToFirestoreDetailed(collection, docId, data, maxAttempts).synced
 
     private fun savePendingFirestoreDoc(collection: String, docId: String, basePayload: Map<String, Any>) {
         synchronized(pendingSyncLock) {
@@ -1957,6 +2273,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             if (trimmed.isBlank()) continue
             if (trimmed.startsWith("/") || trimmed.startsWith("file:", ignoreCase = true) || trimmed.startsWith("content:", ignoreCase = true)) {
                 try { File(trimmed.removePrefix("file://")).delete() } catch (_: Exception) {}
+                continue
+            }
+            if (trimmed.contains("firebasestorage.googleapis.com", ignoreCase = true) ||
+                trimmed.startsWith("gs://", ignoreCase = true)
+            ) {
+                if (!seenKeys.add(trimmed)) continue
+                try {
+                    awaitTask(FirebaseStorage.getInstance().getReferenceFromUrl(trimmed).delete())
+                    results.add(DeleteResult(isSuccess = true, responseCode = 200))
+                } catch (e: Exception) {
+                    android.util.Log.w("YouSnapViewModel", "Firebase Storage media delete notice: ${e.message}")
+                }
                 continue
             }
             val key = extractSupabaseFilename(trimmed) ?: continue
@@ -4018,30 +4346,29 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun uploadTextStory(text: String, gradientStart: String, gradientEnd: String, onComplete: () -> Unit) {
+        if (isB2Uploading.value) return
+        val verifiedAuthUid = try {
+            auth.currentUser?.uid?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (verifiedAuthUid.isBlank()) {
+            uploadErrorMessage.value = "Your session expired or you are not signed in. Please log in again before publishing a story."
+            return
+        }
+
         val profile = profileState.value
         val ownerUsername = profile.username.ifBlank { "user" }
         val displayName = profile.name.ifBlank { ownerUsername }
-        val creatorUid = resolveUploadUserId(ownerUsername)
+        val creatorUid = verifiedAuthUid
         val timestamp = System.currentTimeMillis()
-        val newStory = StoryModel(
-            storyId = timestamp.toString(),
-            ownerUsername = ownerUsername,
-            mediaUrl = "",
-            mediaType = "text",
-            caption = text,
-            bgGradientStart = gradientStart,
-            bgGradientEnd = gradientEnd,
-            timestamp = timestamp,
-            firestoreDocId = ownerUsername
-        )
-        allStories.value = listOf(newStory) + allStories.value.filter { !it.ownerUsername.equals(ownerUsername, ignoreCase = true) }
-        saveStoriesToPrefs()
-        recalculateCreatorStats()
-
         val remoteAvatar = resolveCurrentUserRemotePhotoUrl()
-        val baseStoryDoc = mapOf(
+        val validStoryIdRegex = Regex("^[a-zA-Z0-9_\\-.@ ]{1,128}$")
+        var storyDocId = if (validStoryIdRegex.matches(ownerUsername)) ownerUsername else "story_${creatorUid}"
+
+        fun buildTextStoryPayload(docId: String): Map<String, Any> = mapOf(
             "storyId" to timestamp.toString(),
-            "firestoreDocId" to ownerUsername,
+            "firestoreDocId" to docId,
             "userId" to creatorUid,
             "creatorUid" to creatorUid,
             "username" to ownerUsername,
@@ -4057,27 +4384,71 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             "bgGradientEnd" to gradientEnd,
             "viewerIds" to emptyList<String>(),
             "viewsCount" to 0,
-            "likes" to emptyList<String>()
+            "likes" to emptyList<String>(),
+            "status" to "Active",
+            "isBanned" to false,
+            "isSuspended" to false,
+            "isBlocked" to false,
+            "isViral" to false,
+            "createdAt" to FieldValue.serverTimestamp()
         )
+
+        isB2Uploading.value = true
+        b2UploadProgress.value = 0.45f
+        uploadErrorMessage.value = null
+        uploadStatusMessage.value = "Publishing story..."
+
         viewModelScope.launch {
-            val inFlightKey = "stories/$ownerUsername"
-            inFlightUploadDocKeys[inFlightKey] = System.currentTimeMillis()
-            val synced = try {
-                syncDocumentToFirestoreWithRetry(
+            try {
+                var outcome = syncDocumentToFirestoreDetailed(
                     collection = "stories",
-                    docId = ownerUsername,
-                    data = baseStoryDoc + ("createdAt" to FieldValue.serverTimestamp())
+                    docId = storyDocId,
+                    data = buildTextStoryPayload(storyDocId)
                 )
-            } finally {
-                inFlightUploadDocKeys.remove(inFlightKey)
-            }
-            if (!synced) {
-                savePendingFirestoreDoc("stories", ownerUsername, baseStoryDoc)
-            }
-            if (synced) {
+                if (!outcome.synced && outcome.isPermanentError && storyDocId != "story_${creatorUid}") {
+                    storyDocId = "story_${creatorUid}"
+                    outcome = syncDocumentToFirestoreDetailed(
+                        collection = "stories",
+                        docId = storyDocId,
+                        data = buildTextStoryPayload(storyDocId)
+                    )
+                }
+
+                if (!outcome.synced) {
+                    uploadErrorMessage.value = outcome.errorDetail
+                        ?: "Failed to publish story. Please check your internet connection and retry."
+                    isB2Uploading.value = false
+                    b2UploadProgress.value = 0f
+                    return@launch
+                }
+
+                val newStory = StoryModel(
+                    storyId = timestamp.toString(),
+                    ownerUsername = ownerUsername,
+                    mediaUrl = "",
+                    mediaType = "text",
+                    caption = text,
+                    bgGradientStart = gradientStart,
+                    bgGradientEnd = gradientEnd,
+                    timestamp = timestamp,
+                    firestoreDocId = storyDocId
+                )
+                allStories.value = listOf(newStory) + allStories.value.filter { !it.ownerUsername.equals(ownerUsername, ignoreCase = true) }
+                saveStoriesToPrefs()
+                recalculateCreatorStats()
+
+                b2UploadProgress.value = 1.0f
+                uploadStatusMessage.value = "Upload complete!"
+                delay(200L)
+                isB2Uploading.value = false
+                b2UploadProgress.value = 0f
                 refreshHomeFeed(showIndicator = false)
+                onComplete()
+            } catch (e: Exception) {
+                uploadErrorMessage.value = e.localizedMessage ?: "Failed to publish story."
+                isB2Uploading.value = false
+                b2UploadProgress.value = 0f
             }
-            onComplete()
         }
     }
 
@@ -5455,47 +5826,120 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         if (!alreadyFollowing) {
             toggleFollowUser(targetUsername = username)
         }
+        val targetItem = notifications.value.firstOrNull { it.id == notifId || it.docPath == notifId }
         notifications.value = notifications.value.map {
-            if (it.id == notifId) it.copy(isFollowingBack = true, isRead = true) else it
+            if (it.id == notifId || it.docPath == notifId) {
+                it.copy(isFollowingBack = true, isRead = true, read = true)
+            } else it
         }
         unreadNotificationsCount.value = notifications.value.count { !it.isRead }
         if (notifId.isNotBlank()) {
-            db.collection("notifications").document(notifId)
-                .update(mapOf("isFollowingBack" to true, "isRead" to true))
+            val docRef = if (targetItem?.docPath?.contains("/") == true) {
+                db.document(targetItem.docPath)
+            } else {
+                db.collection("notifications").document(notifId)
+            }
+            docRef.update(mapOf("isFollowingBack" to true, "isRead" to true, "read" to true))
+                .addOnFailureListener { e ->
+                    android.util.Log.w("YouSnapViewModel", "Follow back update notice: ${e.message}")
+                }
         }
     }
     fun followBackUser(notifId: Int, username: String) {
         followBackUser(notifId.toString(), username)
     }
 
+    private fun markBroadcastReadLocally(uid: String, docId: String) {
+        if (uid.isBlank() || docId.isBlank()) return
+        val key = "read_broadcast_ids_$uid"
+        val updated = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
+        if (updated.add(docId)) {
+            prefs.edit().putStringSet(key, updated).apply()
+        }
+    }
+
+    private fun isBroadcastMarkedReadLocally(uid: String, docId: String): Boolean {
+        if (uid.isBlank() || docId.isBlank()) return false
+        return prefs.getStringSet("read_broadcast_ids_$uid", emptySet())?.contains(docId) == true
+    }
+
+    private fun persistNotificationReadState(notif: NotificationEntity) {
+        val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty().trim()
+        if (notif.isBroadcastGlobal) {
+            markBroadcastReadLocally(myUid, notif.id)
+            return
+        }
+        val docRef = if (notif.docPath.contains("/")) {
+            db.document(notif.docPath)
+        } else if (notif.id.isNotBlank()) {
+            db.collection("notifications").document(notif.id)
+        } else {
+            return
+        }
+        docRef.update(mapOf("isRead" to true, "read" to true))
+            .addOnFailureListener { e ->
+                android.util.Log.w("YouSnapViewModel", "Mark notification read notice: ${e.message}")
+            }
+    }
+
     fun markNotificationAsRead(notifId: String) {
         if (notifId.isBlank()) return
+        val targetNotif = notifications.value.firstOrNull { it.id == notifId || it.docPath == notifId }
         notifications.value = notifications.value.map {
-            if (it.id == notifId) it.copy(isRead = true) else it
+            if (it.id == notifId || it.docPath == notifId) {
+                it.copy(isRead = true, read = true)
+            } else it
         }
         unreadNotificationsCount.value = notifications.value.count { !it.isRead }
-        db.collection("notifications").document(notifId).update("isRead", true)
+        if (targetNotif != null) {
+            persistNotificationReadState(targetNotif)
+        } else {
+            db.collection("notifications").document(notifId)
+                .update(mapOf("isRead" to true, "read" to true))
+        }
     }
 
     fun markAllNotificationsAsRead() {
-        val unreadIds = notifications.value.filter { !it.isRead }.map { it.id }
-        if (unreadIds.isEmpty()) return
-        notifications.value = notifications.value.map { it.copy(isRead = true) }
+        val unreadItems = notifications.value.filter { !it.isRead }
+        if (unreadItems.isEmpty()) return
+        notifications.value = notifications.value.map { it.copy(isRead = true, read = true) }
         unreadNotificationsCount.value = 0
-        unreadIds.forEach { id ->
-            if (id.isNotBlank()) {
-                db.collection("notifications").document(id).update("isRead", true)
-            }
+        unreadItems.forEach { item ->
+            persistNotificationReadState(item)
         }
     }
 
     fun removeNotification(notifId: String) {
-        notifDocsByUid.remove(notifId)
-        notifDocsByUsername.remove(notifId)
-        notifications.value = notifications.value.filter { it.id != notifId }
+        val targetItem = notifications.value.firstOrNull { it.id == notifId || it.docPath == notifId }
+        val targetKey = targetItem?.docPath?.ifBlank { targetItem.id } ?: notifId
+        val maps = listOf(
+            notifDocsByUid,
+            notifDocsByUserId,
+            notifDocsByRecipientId,
+            notifDocsByBroadcast,
+            notifDocsByUserSubcol,
+            notifDocsByUsername
+        )
+        maps.forEach { map ->
+            map.remove(targetKey)
+            map.remove(notifId)
+        }
+        notifications.value = notifications.value.filter { it.id != notifId && it.docPath != notifId }
         unreadNotificationsCount.value = notifications.value.count { !it.isRead }
+        if (targetItem?.isBroadcastGlobal == true) {
+            val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty().trim()
+            markBroadcastReadLocally(myUid, targetItem.id)
+            return
+        }
         if (notifId.isNotBlank()) {
-            db.collection("notifications").document(notifId).delete()
+            val docRef = if (targetItem?.docPath?.contains("/") == true) {
+                db.document(targetItem.docPath)
+            } else {
+                db.collection("notifications").document(notifId)
+            }
+            docRef.delete().addOnFailureListener { e ->
+                android.util.Log.w("YouSnapViewModel", "Delete notification notice: ${e.message}")
+            }
         }
     }
     fun removeNotification(notifId: Int) {
@@ -5507,13 +5951,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
                 if (!token.isNullOrBlank()) {
                     prefs.edit().putString("fcm_token", token).apply()
-                    val uid = activeUserUid()
+                    val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() } ?: activeUserUid()
                     val profile = _profileState.value
-                    if (!uid.isNullOrBlank()) {
+                    if (!uid.isNullOrBlank() && auth.currentUser?.uid == uid) {
                         val link = DeepLinkHelper.buildProfileUrl(uid)
                         profileLinkByUid[uid] = link
                         db.collection("users").document(uid).set(
                             mapOf(
+                                "uid" to uid,
+                                "userId" to uid,
                                 "fcmToken" to token,
                                 "fcmUpdatedAt" to System.currentTimeMillis(),
                                 "username" to profile.username,
@@ -5616,49 +6062,203 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     private fun stopListeningToNotifications() {
         notifUidListener?.remove()
         notifUidListener = null
+        notifUserIdListener?.remove()
+        notifUserIdListener = null
+        notifRecipientIdListener?.remove()
+        notifRecipientIdListener = null
+        notifBroadcastListener?.remove()
+        notifBroadcastListener = null
+        notifUserSubcolListener?.remove()
+        notifUserSubcolListener = null
         notifUsernameListener?.remove()
         notifUsernameListener = null
         notifDocsByUid.clear()
+        notifDocsByUserId.clear()
+        notifDocsByRecipientId.clear()
+        notifDocsByBroadcast.clear()
+        notifDocsByUserSubcol.clear()
         notifDocsByUsername.clear()
+    }
+
+    private fun parseTimestampMillis(rawValue: Any?): Long {
+        return when (rawValue) {
+            is com.google.firebase.Timestamp -> rawValue.toDate().time
+            is java.util.Date -> rawValue.time
+            is Number -> {
+                val n = rawValue.toLong()
+                if (n in 1L..9_999_999_999L) n * 1000L else n
+            }
+            is String -> {
+                val clean = rawValue.trim()
+                if (clean.isBlank()) {
+                    0L
+                } else {
+                    clean.toLongOrNull()?.let { n ->
+                        if (n in 1L..9_999_999_999L) n * 1000L else n
+                    } ?: try {
+                        java.time.Instant.parse(clean).toEpochMilli()
+                    } catch (_: Throwable) {
+                        val patterns = listOf(
+                            "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                            "yyyy-MM-dd'T'HH:mm:ssZ",
+                            "yyyy-MM-dd HH:mm:ss",
+                            "yyyy-MM-dd"
+                        )
+                        var parsed = 0L
+                        for (pattern in patterns) {
+                            try {
+                                val sdf = java.text.SimpleDateFormat(pattern, java.util.Locale.US)
+                                val date = sdf.parse(clean)
+                                if (date != null) {
+                                    parsed = date.time
+                                    break
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                        parsed
+                    }
+                }
+            }
+            else -> 0L
+        }
+    }
+
+    private fun extractNotificationTimestampMillis(doc: com.google.firebase.firestore.DocumentSnapshot): Long {
+        val createdAtEstimate = try {
+            doc.get("createdAt", com.google.firebase.firestore.DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (_: Throwable) {
+            doc.get("createdAt")
+        }
+        val candidates = listOf(
+            createdAtEstimate,
+            doc.get("timestamp"),
+            doc.get("sentAt"),
+            doc.get("updatedAt")
+        )
+        for (candidate in candidates) {
+            val ms = parseTimestampMillis(candidate)
+            if (ms > 0L) return ms
+        }
+        return if (doc.metadata.hasPendingWrites()) System.currentTimeMillis() else 0L
     }
 
     fun startListeningToNotifications() {
         stopListeningToNotifications()
-        val myUid = activeUserUid().orEmpty()
+        val authUid = auth.currentUser?.uid?.trim().orEmpty()
+        val myUid = authUid.ifBlank { activeUserUid().orEmpty().trim() }
         val myUsername = _profileState.value.username.trim()
         if (myUid.isBlank() && (myUsername.isBlank() || myUsername == "user")) return
 
         fun parseNotif(doc: com.google.firebase.firestore.DocumentSnapshot): NotificationEntity? {
-            val senderUsername = doc.getString("senderUsername") ?: doc.getString("username") ?: ""
-            if (senderUsername.isBlank()) return null
-            val ts = doc.getLong("timestamp") ?: System.currentTimeMillis()
-            val type = (doc.getString("type") ?: "activity").lowercase()
+            val type = (doc.getString("type") ?: "activity").trim().lowercase().ifBlank { "activity" }
+            val isAdminOrBroadcast = type == "admin_message" || type == "broadcast"
+            val title = (doc.getString("title") ?: doc.getString("subject") ?: "").trim()
+            val message = (doc.getString("message")
+                ?: doc.getString("body")
+                ?: doc.getString("detail")
+                ?: doc.getString("text")
+                ?: "").trim()
+            val senderUsername = (doc.getString("senderUsername") ?: doc.getString("username") ?: "").trim()
+            val userId = (doc.getString("userId") ?: doc.getString("uid") ?: "").trim()
+            val recipientId = (doc.getString("recipientId") ?: "").trim()
+            val recipientUid = (doc.getString("recipientUid") ?: "").trim()
+            val recipientUsername = (doc.getString("recipientUsername") ?: "").trim()
+
+            // For broadcast docs, make sure a broadcast targeted specifically to another user is never shown here
+            if (type == "broadcast" && myUid.isNotBlank()) {
+                val explicitTargets = listOf(userId, recipientId, recipientUid)
+                    .filter { it.isNotBlank() && !it.equals("all", ignoreCase = true) && it != "*" }
+                if (explicitTargets.isNotEmpty() && myUid !in explicitTargets) {
+                    return null
+                }
+            }
+
+            if (!isAdminOrBroadcast && senderUsername.isBlank() && title.isBlank() && message.isBlank()) {
+                return null
+            }
+
+            val ts = extractNotificationTimestampMillis(doc)
+            val displayTime = if (ts > 0L) formatRelativeTime(ts) else "Recently"
+
+            val hasIsRead = doc.contains("isRead")
+            val hasRead = doc.contains("read")
+            val isReadField = doc.getBoolean("isRead")
+            val readField = doc.getBoolean("read")
+            val rawIsUnread = (isReadField == false) || (readField == false) || (!hasIsRead && !hasRead)
+
+            val docPath = doc.reference.path
+            val isOwnedByMe = myUid.isNotBlank() && (
+                userId == myUid ||
+                    recipientId == myUid ||
+                    recipientUid == myUid ||
+                    docPath.startsWith("users/$myUid/notifications/")
+                )
+            val isBroadcastGlobal = (type == "broadcast") && !isOwnedByMe
+            val effectiveIsRead = if (isBroadcastGlobal && isBroadcastMarkedReadLocally(myUid, doc.id)) {
+                true
+            } else {
+                !rawIsUnread
+            }
+            val effectiveReadBool = if (effectiveIsRead) true else (readField ?: false)
+
             val followingMap = otherUserIsFollowing.value
             val isFollowingBack = doc.getBoolean("isFollowingBack") == true ||
-                (followingMap.entries.firstOrNull { it.key.equals(senderUsername, ignoreCase = true) }?.value == true)
+                (senderUsername.isNotBlank() &&
+                    followingMap.entries.firstOrNull { it.key.equals(senderUsername, ignoreCase = true) }?.value == true)
+
+            val resolvedTitle = when {
+                title.isNotBlank() -> title
+                type == "broadcast" -> "Announcement"
+                type == "admin_message" -> "Admin Message"
+                else -> ""
+            }
+            val resolvedSenderName = doc.getString("senderName").orEmpty().ifBlank {
+                if (isAdminOrBroadcast) resolvedTitle else senderUsername
+            }
+
             return NotificationEntity(
                 id = doc.id,
                 type = type,
+                title = resolvedTitle,
+                message = message,
                 username = senderUsername,
                 senderUid = doc.getString("senderUid").orEmpty(),
-                senderName = doc.getString("senderName").orEmpty().ifBlank { senderUsername },
+                senderName = resolvedSenderName,
                 userAvatarUrl = doc.getString("senderAvatar").orEmpty(),
-                recipientUid = doc.getString("recipientUid").orEmpty(),
-                recipientUsername = doc.getString("recipientUsername").orEmpty(),
+                userId = userId,
+                recipientId = recipientId,
+                recipientUid = recipientUid,
+                recipientUsername = recipientUsername,
                 postId = doc.getString("postId").orEmpty(),
                 postMediaUrl = com.example.data.CdnConfig.getFullMediaUrl(doc.getString("postMediaUrl").orEmpty()),
-                time = formatRelativeTime(ts),
-                detail = doc.getString("detail").orEmpty(),
+                time = displayTime,
+                detail = message,
                 isFollowingBack = isFollowingBack,
-                isRead = doc.getBoolean("isRead") ?: false,
-                timestamp = ts
+                isRead = effectiveIsRead,
+                read = effectiveReadBool,
+                timestamp = ts,
+                docPath = docPath,
+                isBroadcastGlobal = isBroadcastGlobal
             )
         }
 
         fun publishMerged() {
             val combined = LinkedHashMap<String, NotificationEntity>()
-            notifDocsByUid.forEach { (id, item) -> combined[id] = item }
-            notifDocsByUsername.forEach { (id, item) -> combined[id] = item }
+            listOf(
+                notifDocsByUid,
+                notifDocsByUserId,
+                notifDocsByRecipientId,
+                notifDocsByBroadcast,
+                notifDocsByUserSubcol,
+                notifDocsByUsername
+            ).forEach { sourceMap ->
+                sourceMap.forEach { (key, item) ->
+                    val existing = combined[key]
+                    if (existing == null || item.timestamp >= existing.timestamp) {
+                        combined[key] = item
+                    }
+                }
+            }
             val sorted = combined.values.sortedByDescending { it.timestamp }
             notifications.value = sorted
             unreadNotificationsCount.value = sorted.count { !it.isRead }
@@ -5671,28 +6271,41 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             if (snapshot == null) return
             targetMap.clear()
             snapshot.documents.forEach { doc ->
-                parseNotif(doc)?.let { targetMap[doc.id] = it }
+                parseNotif(doc)?.let { entity ->
+                    val key = entity.docPath.ifBlank { entity.id }
+                    targetMap[key] = entity
+                }
             }
             publishMerged()
 
             snapshot.documentChanges.forEach { change ->
                 if (change.type == DocumentChange.Type.ADDED) {
                     val notif = parseNotif(change.document) ?: return@forEach
-                    val isSelf = (notif.senderUid.isNotBlank() && notif.senderUid == myUid) ||
-                        notif.username.equals(myUsername, ignoreCase = true)
+                    val typeLower = notif.type.lowercase()
+                    val isAdminOrBroadcast = typeLower == "admin_message" || typeLower == "broadcast"
+                    val isSelf = !isAdminOrBroadcast && (
+                        (notif.senderUid.isNotBlank() && notif.senderUid == myUid) ||
+                            (notif.username.isNotBlank() && notif.username.equals(myUsername, ignoreCase = true))
+                        )
                     val isFresh = notif.timestamp >= (appLaunchTimestampMs - 5_000L)
                     if (!isSelf && !notif.isRead && isFresh && displayedSystemNotifIds.add(notif.id)) {
-                        val title = when (notif.type.lowercase()) {
+                        val pushTitle = when (typeLower) {
+                            "admin_message" -> notif.title.ifBlank { "Admin Message" }
+                            "broadcast" -> notif.title.ifBlank { "YouSnap Announcement" }
                             "follow" -> "New Follower"
                             "like" -> "New Like"
                             "comment" -> "New Comment"
-                            else -> "YouSnap"
+                            else -> notif.title.ifBlank { "YouSnap" }
                         }
-                        val body = "@${notif.username} ${notif.detail}".trim()
+                        val pushBody = if (isAdminOrBroadcast) {
+                            notif.message.ifBlank { notif.detail }.ifBlank { pushTitle }
+                        } else {
+                            "@${notif.username} ${notif.detail}".trim()
+                        }
                         YouSnapNotificationHelper.showNotification(
                             context = app,
-                            title = title,
-                            body = body,
+                            title = pushTitle,
+                            body = pushBody,
                             type = notif.type,
                             senderUsername = notif.username,
                             postId = notif.postId,
@@ -5704,20 +6317,64 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
 
         if (myUid.isNotBlank()) {
-            notifUidListener = db.collection("notifications")
-                .whereEqualTo("recipientUid", myUid)
-                .limit(100)
+            // Query 1: notifications where userId == currentAuthUid (no orderBy to avoid composite index)
+            notifUserIdListener = db.collection("notifications")
+                .whereEqualTo("userId", myUid)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
-                        android.util.Log.w("YouSnapViewModel", "Notif UID listener notice: ${error.message}")
+                        android.util.Log.w("YouSnapViewModel", "Notif userId listener notice: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    handleSnapshot(notifDocsByUserId, snapshot)
+                }
+
+            // Query 2: notifications where recipientId == currentAuthUid (no orderBy)
+            notifRecipientIdListener = db.collection("notifications")
+                .whereEqualTo("recipientId", myUid)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        android.util.Log.w("YouSnapViewModel", "Notif recipientId listener notice: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    handleSnapshot(notifDocsByRecipientId, snapshot)
+                }
+
+            // Query 3: notifications where recipientUid == currentAuthUid (social activity)
+            notifUidListener = db.collection("notifications")
+                .whereEqualTo("recipientUid", myUid)
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        android.util.Log.w("YouSnapViewModel", "Notif recipientUid listener notice: ${error.message}")
                         return@addSnapshotListener
                     }
                     handleSnapshot(notifDocsByUid, snapshot)
                 }
+
+            // Query 4: broadcast announcements (type == "broadcast", no orderBy)
+            notifBroadcastListener = db.collection("notifications")
+                .whereEqualTo("type", "broadcast")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        android.util.Log.w("YouSnapViewModel", "Notif broadcast listener notice: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    handleSnapshot(notifDocsByBroadcast, snapshot)
+                }
+
+            // Query 5: users/{uid}/notifications subcollection (no orderBy)
+            notifUserSubcolListener = db.collection("users")
+                .document(myUid)
+                .collection("notifications")
+                .addSnapshotListener { snapshot, error ->
+                    if (error != null) {
+                        android.util.Log.w("YouSnapViewModel", "Notif subcollection listener notice: ${error.message}")
+                        return@addSnapshotListener
+                    }
+                    handleSnapshot(notifDocsByUserSubcol, snapshot)
+                }
         } else if (myUsername.isNotBlank() && myUsername != "user") {
             notifUsernameListener = db.collection("notifications")
                 .whereEqualTo("recipientUsername", myUsername)
-                .limit(100)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         android.util.Log.w("YouSnapViewModel", "Notif username listener notice: ${error.message}")
@@ -5729,6 +6386,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun formatRelativeTime(timestampMs: Long): String {
+        if (timestampMs <= 0L) return "Recently"
         val diff = (System.currentTimeMillis() - timestampMs).coerceAtLeast(0L)
         val seconds = diff / 1000L
         val minutes = seconds / 60L
@@ -5739,7 +6397,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             minutes < 60L -> "${minutes}m"
             hours < 24L -> "${hours}h"
             days < 7L -> "${days}d"
-            else -> "${days / 7L}w"
+            else -> {
+                val sdf = java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US)
+                sdf.format(java.util.Date(timestampMs))
+            }
         }
     }
 
@@ -5824,7 +6485,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             .document(uid)
             .update(deviceFields)
             .addOnFailureListener { e ->
-                android.util.Log.w("YouSnapViewModel", "Device metadata sync notice: ${e.message}")
+                if (e is com.google.firebase.firestore.FirebaseFirestoreException &&
+                    e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND &&
+                    auth.currentUser?.uid == uid
+                ) {
+                    db.collection("users")
+                        .document(uid)
+                        .set(buildUserDocMap(_profileState.value, uid), SetOptions.merge())
+                        .addOnFailureListener { innerErr ->
+                            android.util.Log.w("YouSnapViewModel", "Device metadata create notice: ${innerErr.message}")
+                        }
+                } else {
+                    android.util.Log.w("YouSnapViewModel", "Device metadata sync notice: ${e.message}")
+                }
             }
     }
 
@@ -7059,6 +7732,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             hasDirtyLocalAvatar
 
                         val pendingSyncMap = mutableMapOf<String, Any>()
+                        if (doc.getString("uid").isNullOrBlank()) {
+                            pendingSyncMap["uid"] = uid
+                        }
+                        if (doc.getString("userId").isNullOrBlank()) {
+                            pendingSyncMap["userId"] = uid
+                        }
+                        if (doc.getString("email").isNullOrBlank() && normalizedEmail.isNotBlank()) {
+                            pendingSyncMap["email"] = normalizedEmail
+                        }
                         if (remoteLink.isBlank()) {
                             pendingSyncMap["profileLink"] = expectedLink
                         }
@@ -7255,11 +7937,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
 
             auth.signInWithEmailAndPassword(normalizedEmail, pass).addOnSuccessListener { result ->
-                val uid = result.user?.uid
+                val uid = auth.currentUser?.uid ?: result.user?.uid
                 val cached = loadProfileFromPrefs(uid, normalizedEmail)
-                if (cached != null) {
+                val activeProfile = if (cached != null) {
                     _profileState.value = cached
                     saveProfileToPrefs(cached, uid)
+                    cached
                 } else if (uid != null) {
                     val fallback = ProfileEntity(
                         id = uid.hashCode(),
@@ -7271,11 +7954,26 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     )
                     _profileState.value = fallback
                     saveProfileToPrefs(fallback, uid)
+                    fallback
+                } else {
+                    _profileState.value
                 }
                 prefs.edit().remove("pending_logout_signout").apply()
                 loadProfileVisitsFromPrefs()
                 recalculateCreatorStats()
-                fetchAndSyncUserProfile()
+                if (!uid.isNullOrBlank()) {
+                    db.collection("users").document(uid).get().addOnSuccessListener { userDoc ->
+                        if (!userDoc.exists() && auth.currentUser?.uid == uid) {
+                            db.collection("users").document(uid)
+                                .set(buildUserDocMap(activeProfile, uid), SetOptions.merge())
+                        }
+                        fetchAndSyncUserProfile()
+                    }.addOnFailureListener {
+                        fetchAndSyncUserProfile()
+                    }
+                } else {
+                    fetchAndSyncUserProfile()
+                }
                 loadFollowingFromFirestore()
                 startListeningToNotifications()
                 startListeningToAccountStatus()
