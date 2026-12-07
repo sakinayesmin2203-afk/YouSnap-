@@ -5863,8 +5863,46 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         return prefs.getStringSet("read_broadcast_ids_$uid", emptySet())?.contains(docId) == true
     }
 
+    private fun markNotificationReadLocally(uid: String, docId: String, docPath: String) {
+        val scopedUid = uid.ifBlank { "guest" }
+        val key = "read_notif_ids_$scopedUid"
+        val updated = prefs.getStringSet(key, emptySet())?.toMutableSet() ?: mutableSetOf()
+        var changed = false
+        if (docId.isNotBlank() && updated.add(docId)) changed = true
+        if (docPath.isNotBlank() && updated.add(docPath)) changed = true
+        if (changed) {
+            prefs.edit().putStringSet(key, updated).apply()
+        }
+    }
+
+    private fun isNotificationMarkedReadLocally(uid: String, docId: String, docPath: String): Boolean {
+        val scopedUid = uid.ifBlank { "guest" }
+        val readSet = prefs.getStringSet("read_notif_ids_$scopedUid", emptySet()) ?: return false
+        return (docId.isNotBlank() && docId in readSet) || (docPath.isNotBlank() && docPath in readSet)
+    }
+
+    private fun updateBackingNotifMapsAsRead(targetIds: Set<String>) {
+        if (targetIds.isEmpty()) return
+        val maps = listOf(
+            notifDocsByUid,
+            notifDocsByUserId,
+            notifDocsByRecipientId,
+            notifDocsByBroadcast,
+            notifDocsByUserSubcol,
+            notifDocsByUsername
+        )
+        maps.forEach { map ->
+            map.entries.forEach { (key, entity) ->
+                if (key in targetIds || entity.id in targetIds || entity.docPath in targetIds) {
+                    map[key] = entity.copy(isRead = true, read = true)
+                }
+            }
+        }
+    }
+
     private fun persistNotificationReadState(notif: NotificationEntity) {
         val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty().trim()
+        markNotificationReadLocally(myUid, notif.id, notif.docPath)
         if (notif.isBroadcastGlobal) {
             markBroadcastReadLocally(myUid, notif.id)
             return
@@ -5885,6 +5923,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     fun markNotificationAsRead(notifId: String) {
         if (notifId.isBlank()) return
         val targetNotif = notifications.value.firstOrNull { it.id == notifId || it.docPath == notifId }
+        val keys = buildSet {
+            add(notifId)
+            targetNotif?.id?.takeIf { it.isNotBlank() }?.let(::add)
+            targetNotif?.docPath?.takeIf { it.isNotBlank() }?.let(::add)
+        }
+        updateBackingNotifMapsAsRead(keys)
         notifications.value = notifications.value.map {
             if (it.id == notifId || it.docPath == notifId) {
                 it.copy(isRead = true, read = true)
@@ -5894,14 +5938,21 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         if (targetNotif != null) {
             persistNotificationReadState(targetNotif)
         } else {
+            val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty().trim()
+            markNotificationReadLocally(myUid, notifId, "")
             db.collection("notifications").document(notifId)
                 .update(mapOf("isRead" to true, "read" to true))
         }
     }
 
     fun markAllNotificationsAsRead() {
-        val unreadItems = notifications.value.filter { !it.isRead }
-        if (unreadItems.isEmpty()) return
+        val unreadItems = notifications.value.filter { !it.isRead || !it.read }
+        if (unreadItems.isEmpty()) {
+            unreadNotificationsCount.value = 0
+            return
+        }
+        val keys = unreadItems.flatMap { listOfNotNull(it.id.takeIf(String::isNotBlank), it.docPath.takeIf(String::isNotBlank)) }.toSet()
+        updateBackingNotifMapsAsRead(keys)
         notifications.value = notifications.value.map { it.copy(isRead = true, read = true) }
         unreadNotificationsCount.value = 0
         unreadItems.forEach { item ->
@@ -6194,11 +6245,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     docPath.startsWith("users/$myUid/notifications/")
                 )
             val isBroadcastGlobal = (type == "broadcast") && !isOwnedByMe
-            val effectiveIsRead = if (isBroadcastGlobal && isBroadcastMarkedReadLocally(myUid, doc.id)) {
-                true
-            } else {
+            val effectiveIsRead = isNotificationMarkedReadLocally(myUid, doc.id, docPath) ||
+                (isBroadcastGlobal && isBroadcastMarkedReadLocally(myUid, doc.id)) ||
                 !rawIsUnread
-            }
             val effectiveReadBool = if (effectiveIsRead) true else (readField ?: false)
 
             val followingMap = otherUserIsFollowing.value
