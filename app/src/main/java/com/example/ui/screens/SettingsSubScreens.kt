@@ -2447,9 +2447,8 @@ fun MonetizationScreen(
     val targetPhotos = 10
     val targetStories = 20
 
-    val isAutoFilled by viewModel.isMonetizationAutoFilled.collectAsState()
     val isFilledFromApplication = normalizedStatus == "pending" || normalizedStatus == "approved"
-    val isRequirementsFilled = isFilledFromApplication || isAutoFilled
+    val isRequirementsFilled = isFilledFromApplication
 
     val followers = if (isRequirementsFilled) maxOf(liveFollowers, targetFollowers) else liveFollowers
     val videoViews = if (isRequirementsFilled) maxOf(liveVideoViews, targetViews) else liveVideoViews
@@ -2565,67 +2564,13 @@ fun MonetizationScreen(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Eligibility Requirements",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-
-                if (!isFilledFromApplication) {
-                    val isAlreadyMetOrFilled = isAutoFilled || isRealEligible
-                    val buttonAccent = if (isAlreadyMetOrFilled) Color(0xFF2EB85C) else Color(0xFFE1306C)
-                    OutlinedButton(
-                        onClick = {
-                            if (isAutoFilled) {
-                                viewModel.setMonetizationAutoFilled(false)
-                                Toast.makeText(
-                                    viewModel.app,
-                                    "Auto fill cleared.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            } else {
-                                viewModel.setMonetizationAutoFilled(true)
-                                Toast.makeText(
-                                    viewModel.app,
-                                    "Eligibility requirements auto-filled!",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        },
-                        enabled = isAutoFilled || !isRealEligible,
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, buttonAccent.copy(alpha = 0.6f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = buttonAccent.copy(alpha = 0.08f),
-                            contentColor = buttonAccent,
-                            disabledContainerColor = Color(0xFF2EB85C).copy(alpha = 0.08f),
-                            disabledContentColor = Color(0xFF2EB85C)
-                        ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .testTag("monetization_autofill_button")
-                    ) {
-                        Icon(
-                            imageVector = if (isAlreadyMetOrFilled) Icons.Default.CheckCircle else Icons.Default.AutoFixHigh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isAlreadyMetOrFilled) "Auto Filled" else "Auto Fill",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
+            Text(
+                text = "Eligibility Requirements",
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth()
+            )
 
             // Metric Tracker 1: Followers
             EligibilityRequirementCard(

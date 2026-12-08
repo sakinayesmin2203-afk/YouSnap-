@@ -78,7 +78,7 @@ sealed class Screen {
     object Create : Screen()
     object Notifications : Screen()
     object Profile : Screen()
-    data class OtherProfile(val username: String) : Screen()
+    data class OtherProfile(val username: String, val uid: String = "") : Screen()
     object Settings : Screen()
     object EditProfile : Screen()
     object PrivacySecurity : Screen()
@@ -265,7 +265,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     
     // Monetization & Analytics state
     val monetizationStatus = MutableStateFlow("Not Eligible")
-    val isMonetizationAutoFilled = MutableStateFlow(false)
     val videoViewsCount = MutableStateFlow(0)
     val photoUploadsCount = MutableStateFlow(0)
     val storiesUploadedCount = MutableStateFlow(0)
@@ -361,12 +360,24 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun isOwnedByCurrentUser(creatorUsername: String, creatorUid: String): Boolean {
-        val myUid = activeUserUid()
-        if (!myUid.isNullOrBlank() && creatorUid.isNotBlank() && myUid == creatorUid) {
-            return true
+        val myUid = activeUserUid()?.trim().orEmpty()
+        val cleanCreatorUid = creatorUid.trim()
+        if (myUid.isNotBlank() && cleanCreatorUid.isNotBlank()) {
+            return myUid == cleanCreatorUid
         }
-        val myUsername = _profileState.value.username.trim()
-        return myUsername.isNotBlank() && creatorUsername.trim().equals(myUsername, ignoreCase = true)
+        val cleanCreatorUsername = creatorUsername.trim().removePrefix("@")
+        if (cleanCreatorUsername.isBlank()) return false
+        if (myUid.isNotBlank()) {
+            val knownCreatorUid = userUidByUsername[cleanCreatorUsername.lowercase()]?.trim().orEmpty()
+            if (knownCreatorUid.isNotBlank()) {
+                return myUid == knownCreatorUid
+            }
+        }
+        val myUsername = _profileState.value.username.trim().removePrefix("@")
+        if (myUsername.isBlank() || myUsername.equals("user", ignoreCase = true)) {
+            return false
+        }
+        return cleanCreatorUsername.equals(myUsername, ignoreCase = true)
     }
 
     fun recalculateCreatorStats() {
@@ -661,6 +672,39 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
         } catch (e: Throwable) {
             android.util.Log.e("YouSnapViewModel", "fetchAllUsers safe: ${e.message}")
+        }
+    }
+
+    fun fetchTargetUserProfile(username: String, knownUid: String = "") {
+        val cleanUsername = username.trim().removePrefix("@")
+        val cleanUid = knownUid.trim().ifBlank { resolveUserUid(cleanUsername) }
+        try {
+            fun mergeUserDoc(doc: DocumentSnapshot) {
+                if (!doc.exists()) return
+                val docStatus = doc.getString("status")?.trim().orEmpty()
+                val isDeletedUser = doc.getBoolean("isDeleted") == true ||
+                    doc.getBoolean("deleted") == true ||
+                    docStatus.equals("Deleted", ignoreCase = true)
+                if (isDeletedUser) return
+                val user = extractUserProfileFromDoc(doc) ?: return
+                updateUserMonetizationStatusCache(doc, user)
+                val resolvedUname = user.username.trim()
+                allUsers.value = (allUsers.value.filterNot {
+                    resolvedUname.isNotBlank() && it.username.equals(resolvedUname, ignoreCase = true)
+                } + user)
+            }
+
+            if (cleanUid.isNotBlank()) {
+                db.collection("users").document(cleanUid).get()
+                    .addOnSuccessListener { doc -> mergeUserDoc(doc) }
+            } else if (cleanUsername.isNotBlank()) {
+                db.collection("users").whereEqualTo("username", cleanUsername).limit(1).get()
+                    .addOnSuccessListener { snap ->
+                        snap.documents.firstOrNull()?.let { mergeUserDoc(it) }
+                    }
+            }
+        } catch (e: Throwable) {
+            android.util.Log.w("YouSnapViewModel", "fetchTargetUserProfile safe: ${e.message}")
         }
     }
 
@@ -980,15 +1024,30 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun openUserProfile(username: String, creatorUid: String = "") {
+        val cleanUsername = username.trim().removePrefix("@")
+        val cleanUid = creatorUid.trim()
+        if (cleanUsername.isBlank() && cleanUid.isBlank()) return
+        clearOpenedHomePost()
+        if (isOwnedByCurrentUser(cleanUsername, cleanUid)) {
+            navigateTo(Screen.Profile)
+        } else {
+            val displayUsername = cleanUsername.ifBlank { usernameByUid[cleanUid].orEmpty() }.ifBlank { "user" }
+            navigateTo(Screen.OtherProfile(displayUsername, cleanUid))
+        }
+    }
+
     fun navigateTo(screen: Screen) {
-        if ((screen is Screen.Profile ||
-                (screen is Screen.OtherProfile && isOwnedByCurrentUser(screen.username, ""))) &&
-            _currentScreen.value != screen
-        ) {
+        val normalizedScreen = if (screen is Screen.OtherProfile && isOwnedByCurrentUser(screen.username, screen.uid)) {
+            Screen.Profile
+        } else {
+            screen
+        }
+        if (normalizedScreen is Screen.Profile && _currentScreen.value != normalizedScreen) {
             recordProfileVisit()
         }
-        backstack.push(screen)
-        _currentScreen.value = screen
+        backstack.push(normalizedScreen)
+        _currentScreen.value = normalizedScreen
     }
 
     fun navigateBack(): Boolean {
@@ -1053,7 +1112,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             myFollowersCount.value = 0
             myFollowingCount.value = 0
             monetizationStatus.value = "Not Eligible"
-            isMonetizationAutoFilled.value = false
             profileVisitsCount.value = 0
             recalculateCreatorStats()
             clearAndNavigateTo(Screen.Login)
@@ -3886,6 +3944,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
             val effectiveUrl = imageUrl.ifBlank { targetPhoto?.imageUrl.orEmpty() }
             val effectiveOwner = creatorUsername.ifBlank { targetPhoto?.creatorUsername.orEmpty() }
+            val effectiveUid = creatorUid.ifBlank { targetPhoto?.creatorUid.orEmpty() }
+            if (!isOwnedByCurrentUser(effectiveOwner, effectiveUid)) {
+                android.util.Log.w("YouSnapViewModel", "Blocked unauthorized photo delete attempt for @$effectiveOwner")
+                Toast.makeText(app, "You can only delete your own posts.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             val safeOwner = effectiveOwner.lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(32)
             val targetKey = extractSupabaseFilename(effectiveUrl)
             val targetFullUrl = com.example.data.CdnConfig.getFullMediaUrl(effectiveUrl)
@@ -4055,6 +4119,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteReelVideo(reel: ReelEntity, onComplete: () -> Unit) {
         viewModelScope.launch {
+            if (!isOwnedByCurrentUser(reel.creatorUsername, reel.creatorUid)) {
+                android.util.Log.w("YouSnapViewModel", "Blocked unauthorized reel delete attempt for @${reel.creatorUsername}")
+                Toast.makeText(app, "You can only delete your own videos.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             val targetKey = extractSupabaseFilename(reel.mediaUrl)
             val safeOwner = reel.creatorUsername.lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(32)
             val targetFullUrl = com.example.data.CdnConfig.getFullMediaUrl(reel.mediaUrl)
@@ -4452,7 +4521,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun resolveUserUid(username: String, knownUid: String = ""): String {
+    fun resolveUserUid(username: String, knownUid: String = ""): String {
         if (knownUid.isNotBlank()) return knownUid.trim()
         val key = username.trim().lowercase()
         if (key.isBlank()) return ""
@@ -5055,6 +5124,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     fun deleteStory(username: String, onComplete: () -> Unit) {
         viewModelScope.launch {
             val trimmedUsername = username.trim()
+            val ownerUid = resolveUserUid(trimmedUsername)
+            if (!isOwnedByCurrentUser(trimmedUsername, ownerUid)) {
+                android.util.Log.w("YouSnapViewModel", "Blocked unauthorized story delete attempt for @$trimmedUsername")
+                Toast.makeText(app, "You can only delete your own stories.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             val safeOwner = trimmedUsername.lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(32)
             val matchingStories = allStories.value.filter { it.ownerUsername.equals(trimmedUsername, ignoreCase = true) }
             val currentStory = currentStoryState.value?.takeIf { it.ownerUsername.equals(trimmedUsername, ignoreCase = true) }
@@ -7035,7 +7110,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val totalViews = maxOf(videoViewsCount.value, currentProfile.videoViewsCount).coerceAtLeast(0)
 
         monetizationStatus.value = "Pending"
-        isMonetizationAutoFilled.value = false
         val updatedProfile = currentProfile.copy(monetizationStatus = "Pending")
         _profileState.value = updatedProfile
         saveProfileToPrefs(updatedProfile, uid)
@@ -7091,10 +7165,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 SetOptions.merge()
             )
         }
-    }
-
-    fun setMonetizationAutoFilled(enabled: Boolean) {
-        isMonetizationAutoFilled.value = enabled
     }
 
     fun stopListeningToAccountStatus() {

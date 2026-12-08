@@ -365,13 +365,25 @@ class MainActivity : ComponentActivity() {
                                 onNavigateTo = { viewModel.navigateTo(it) }
                             )
 
-                            // Dynamic Other User Profile Screen
-                            is Screen.OtherProfile -> UserProfileScreen(
-                                username = activeScreen.username,
-                                viewModel = viewModel,
-                                onNavigateBack = { viewModel.navigateBack() },
-                                onNavigateTo = { viewModel.navigateTo(it) }
-                            )
+                            // Dynamic Other User Profile Screen (guards against routing own profile to other-user UI)
+                            is Screen.OtherProfile -> {
+                                if (viewModel.isOwnedByCurrentUser(activeScreen.username, activeScreen.uid)) {
+                                    ProfileScreen(
+                                        viewModel = viewModel,
+                                        profile = profile,
+                                        userReels = reels,
+                                        onNavigateTo = { viewModel.navigateTo(it) }
+                                    )
+                                } else {
+                                    UserProfileScreen(
+                                        username = activeScreen.username,
+                                        viewModel = viewModel,
+                                        onNavigateBack = { viewModel.navigateBack() },
+                                        onNavigateTo = { viewModel.navigateTo(it) },
+                                        targetUserUid = activeScreen.uid
+                                    )
+                                }
+                            }
 
                             // Root Settings Screen
                             is Screen.Settings -> SettingsScreen(

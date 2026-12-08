@@ -94,7 +94,7 @@ fun ReelsScreen(
     val visibleReels = remember(reels, userPrivacyMap, isFollowingMap, currentUserProfile) {
         val filtered = reels.filter { reel ->
             val creator = reel.creatorUsername.lowercase()
-            val isOwner = currentUserProfile.username.equals(creator, ignoreCase = true)
+            val isOwner = viewModel.isOwnedByCurrentUser(reel.creatorUsername, reel.creatorUid)
             val isPrivate = userPrivacyMap[creator] ?: false
             val isFollowing = isFollowingMap[creator] ?: false
             !isPrivate || isOwner || isFollowing
@@ -410,10 +410,10 @@ fun ReelViewportItem(
         }
 
         // Bottom and Left Info Overlay (Username, follow button, caption, music label)
-        val isCurrentUser = (reel.creatorUsername == currentUserProfile.username || reel.creatorUsername == "sakinay_esmin" || reel.creatorUsername == "Sakinay Esmin")
-        val displayedUsername = if (isCurrentUser) currentUserProfile.username else reel.creatorUsername
-        val displayedProfilePic = if (isCurrentUser) currentUserProfile.profilePic else reel.creatorProfilePic
-        val displayedName = if (isCurrentUser) currentUserProfile.name else reel.creatorUsername
+        val isCurrentUser = viewModel.isOwnedByCurrentUser(reel.creatorUsername, reel.creatorUid)
+        val displayedUsername = if (isCurrentUser) currentUserProfile.username.ifBlank { reel.creatorUsername } else reel.creatorUsername
+        val displayedProfilePic = if (isCurrentUser) currentUserProfile.profilePic.ifBlank { reel.creatorProfilePic } else reel.creatorProfilePic
+        val displayedName = if (isCurrentUser) currentUserProfile.name.ifBlank { reel.creatorUsername } else reel.creatorUsername
 
         Column(
             modifier = Modifier
@@ -431,11 +431,11 @@ fun ReelViewportItem(
                 modifier = Modifier
                     .padding(bottom = 8.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable { 
+                    .clickable {
                         if (isCurrentUser) {
                             onNavigateTo?.invoke(Screen.Profile)
                         } else {
-                            onNavigateTo?.invoke(Screen.OtherProfile(reel.creatorUsername))
+                            onNavigateTo?.invoke(Screen.OtherProfile(reel.creatorUsername, reel.creatorUid))
                         }
                     }
                     .padding(4.dp)

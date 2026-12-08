@@ -301,10 +301,10 @@ fun InstagramPostCard(
     val isAccountOwner = remember(photoData, isOwner, currentUsername) {
         if (isOwner != null) {
             isOwner
-        } else if (currentUsername.isNotEmpty() && currentUsername.equals(photoData.creatorUsername, ignoreCase = true)) {
-            true
         } else {
-            photoData.creatorUsername.lowercase() == "you" || photoData.creatorUsername.isEmpty()
+            val cleanCurrent = currentUsername.trim().removePrefix("@")
+            val cleanCreator = photoData.creatorUsername.trim().removePrefix("@")
+            cleanCurrent.isNotEmpty() && !cleanCurrent.equals("user", ignoreCase = true) && cleanCurrent.equals(cleanCreator, ignoreCase = true)
         }
     }
 

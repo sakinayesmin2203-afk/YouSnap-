@@ -70,10 +70,7 @@ fun ProfileScreen(
     // Filter reels to only show the user's uploaded ones, deduplicated and chronological
     val personalReels = remember(userReels, profile.username, currentUid) {
         userReels
-            .filter {
-                it.creatorUsername.equals(profile.username, ignoreCase = true) ||
-                    (!currentUid.isNullOrBlank() && it.creatorUid == currentUid)
-            }
+            .filter { viewModel.isOwnedByCurrentUser(it.creatorUsername, it.creatorUid) }
             .distinctBy { if (it.mediaUrl.isNotEmpty()) it.mediaUrl else "${it.timestamp}" }
             .sortedByDescending { it.createdAtMillis.takeIf { c -> c > 0L } ?: it.timestamp }
     }
@@ -82,10 +79,7 @@ fun ProfileScreen(
     val rawPersonalPhotos by viewModel.personalPhotosState.collectAsState()
     val personalPhotos = remember(rawPersonalPhotos, profile.username, currentUid) {
         rawPersonalPhotos
-            .filter {
-                it.creatorUsername.equals(profile.username, ignoreCase = true) ||
-                    (!currentUid.isNullOrBlank() && it.creatorUid == currentUid)
-            }
+            .filter { viewModel.isOwnedByCurrentUser(it.creatorUsername, it.creatorUid) }
             .distinctBy { if (it.imageUrl.isNotEmpty()) it.imageUrl else "${it.id}" }
             .sortedByDescending { it.createdAtMillis.takeIf { c -> c > 0L } ?: it.id.toLongOrNull() ?: 0L }
     }
@@ -596,7 +590,14 @@ fun ProfileScreen(
                                             .aspectRatio(9f / 16f)
                                             .clip(RoundedCornerShape(2.dp))
                                             .background(Color(0xFF161616))
-                                            .clickable { onNavigateTo(Screen.Reels(startReelId = reel.id)) }
+                                            .clickable {
+                                                onNavigateTo(
+                                                    Screen.Reels(
+                                                        startReelId = reel.id,
+                                                        startMediaUrl = reel.mediaUrl
+                                                    )
+                                                )
+                                            }
                                             .testTag("profile_item_${reel.id}"),
                                         contentAlignment = Alignment.Center
                                     ) {

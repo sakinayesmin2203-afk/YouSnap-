@@ -136,7 +136,7 @@ fun NotificationsScreen(
                                 if (isAdminOrBroadcast || notif.username.isBlank()) {
                                     selectedAnnouncement = notif
                                 } else {
-                                    viewModel.navigateTo(Screen.OtherProfile(notif.username))
+                                    viewModel.openUserProfile(notif.username)
                                 }
                             },
                             onFollowBack = {

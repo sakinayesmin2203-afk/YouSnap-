@@ -47,43 +47,68 @@ fun UserProfileScreen(
     username: String,
     viewModel: YouSnapViewModel,
     onNavigateBack: () -> Unit,
-    onNavigateTo: (Screen) -> Unit
+    onNavigateTo: (Screen) -> Unit,
+    targetUserUid: String = ""
 ) {
     val context = LocalContext.current
+    val cleanUsername = remember(username) { username.trim().removePrefix("@") }
     val allUsers by viewModel.allUsers.collectAsState()
     val followingMap by viewModel.otherUserIsFollowing.collectAsState()
     val rawPhotos by viewModel.personalPhotosState.collectAsState()
     val rawReels by viewModel.reelsState.collectAsState()
     val currentProfile by viewModel.profileState.collectAsState()
 
-    LaunchedEffect(username) {
+    LaunchedEffect(cleanUsername, targetUserUid) {
         viewModel.fetchAllUsers()
+        viewModel.fetchTargetUserProfile(cleanUsername, targetUserUid)
         viewModel.refreshHomeFeed(showIndicator = false)
     }
 
-    val userProfile = remember(allUsers, username) {
-        allUsers.firstOrNull { it.username.equals(username, ignoreCase = true) }
+    val userProfile = remember(allUsers, cleanUsername) {
+        allUsers.firstOrNull { it.username.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) }
     }
-    val userPhotos = remember(rawPhotos, username) {
+    val resolvedTargetUid = remember(targetUserUid, cleanUsername, userProfile, rawPhotos, rawReels) {
+        targetUserUid.trim().takeIf { it.isNotBlank() }
+            ?: rawPhotos.firstOrNull {
+                it.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) && it.creatorUid.isNotBlank()
+            }?.creatorUid
+            ?: rawReels.firstOrNull {
+                it.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) && it.creatorUid.isNotBlank()
+            }?.creatorUid
+            ?: viewModel.resolveUserUid(cleanUsername)
+    }
+    val userPhotos = remember(rawPhotos, cleanUsername, resolvedTargetUid) {
         rawPhotos
-            .filter { it.creatorUsername.equals(username, ignoreCase = true) }
+            .filter { photo ->
+                if (resolvedTargetUid.isNotBlank() && photo.creatorUid.isNotBlank()) {
+                    photo.creatorUid == resolvedTargetUid
+                } else {
+                    photo.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+                }
+            }
             .distinctBy { if (it.imageUrl.isNotEmpty()) it.imageUrl else it.id }
             .sortedByDescending { it.createdAtMillis.takeIf { c -> c > 0L } ?: it.id.toLongOrNull() ?: 0L }
     }
-    val userReels = remember(rawReels, username) {
+    val userReels = remember(rawReels, cleanUsername, resolvedTargetUid) {
         rawReels
-            .filter { it.creatorUsername.equals(username, ignoreCase = true) }
-            .distinctBy { if (it.mediaUrl.isNotEmpty()) it.mediaUrl else "${it.timestamp}" }
+            .filter { reel ->
+                if (resolvedTargetUid.isNotBlank() && reel.creatorUid.isNotBlank()) {
+                    reel.creatorUid == resolvedTargetUid
+                } else {
+                    reel.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+                }
+            }
+            .distinctBy { if (it.mediaUrl.isNotEmpty()) it.mediaUrl else "${it.id}_${it.timestamp}" }
             .sortedByDescending { it.createdAtMillis.takeIf { c -> c > 0L } ?: it.timestamp }
     }
 
     val isFollowing = followingMap.entries
-        .firstOrNull { it.key.equals(username, ignoreCase = true) }?.value ?: false
+        .firstOrNull { it.key.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) }?.value ?: false
 
     val displayName = userProfile?.name?.takeIf { it.isNotBlank() }
         ?: userPhotos.firstOrNull()?.creatorName?.takeIf { it.isNotBlank() }
         ?: userReels.firstOrNull()?.creatorName?.takeIf { it.isNotBlank() }
-        ?: username
+        ?: cleanUsername
     val profilePic = com.example.ui.utils.ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
         photoURL = userProfile?.profilePic,
         profilePic = userPhotos.firstOrNull()?.creatorAvatar,
@@ -93,11 +118,7 @@ fun UserProfileScreen(
     val bioText = userProfile?.bio.orEmpty()
     val followersCount = userProfile?.followersCount ?: 0
     val followingCount = userProfile?.followingCount ?: 0
-    val targetUid = userProfile?.let {
-        userPhotos.firstOrNull()?.creatorUid?.takeIf { uid -> uid.isNotBlank() }
-            ?: userReels.firstOrNull()?.creatorUid?.takeIf { uid -> uid.isNotBlank() }
-            ?: ""
-    } ?: ""
+    val targetUid = resolvedTargetUid
 
     var selectedProfileTab by remember { mutableIntStateOf(0) } // 0: Photos, 1: Reels
     var selectedPhotoIndexForViewer by remember { mutableStateOf<Int?>(null) }
@@ -114,7 +135,7 @@ fun UserProfileScreen(
             CenterAlignedTopAppBar(
                 title = {
                     Text(
-                        text = "@$username",
+                        text = "@$cleanUsername",
                         fontWeight = FontWeight.Black,
                         fontSize = 18.sp
                     )
@@ -142,56 +163,6 @@ fun UserProfileScreen(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        text = "Share Profile",
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Share,
-                                        contentDescription = "Share Profile"
-                                    )
-                                },
-                                onClick = {
-                                    showMoreMenu = false
-                                    val profileUrl = viewModel.getProfileShareUrl(username, targetUid)
-                                    com.example.ui.utils.DeepLinkHelper.shareLinkSheet(
-                                        context = context,
-                                        subject = "YouSnap Profile",
-                                        text = profileUrl,
-                                        chooserTitle = "Share profile via"
-                                    )
-                                },
-                                modifier = Modifier.testTag("menu_share_profile")
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = "Copy Profile Link",
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Link,
-                                        contentDescription = "Copy Profile Link"
-                                    )
-                                },
-                                onClick = {
-                                    showMoreMenu = false
-                                    val profileUrl = viewModel.getProfileShareUrl(username, targetUid)
-                                    com.example.ui.utils.DeepLinkHelper.copyLinkToClipboard(
-                                        context = context,
-                                        label = "Profile Link",
-                                        url = profileUrl,
-                                        toastMessage = "Profile link copied! 🔗"
-                                    )
-                                },
-                                modifier = Modifier.testTag("menu_copy_profile_link")
-                            )
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
                                         text = "Report",
                                         color = MaterialTheme.colorScheme.error,
                                         fontWeight = FontWeight.Medium
@@ -209,6 +180,31 @@ fun UserProfileScreen(
                                     showReportSheet = true
                                 },
                                 modifier = Modifier.testTag("menu_report_profile")
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "Share Profile",
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Share,
+                                        contentDescription = "Share Profile"
+                                    )
+                                },
+                                onClick = {
+                                    showMoreMenu = false
+                                    val profileUrl = viewModel.getProfileShareUrl(cleanUsername, targetUid)
+                                    com.example.ui.utils.DeepLinkHelper.shareLinkSheet(
+                                        context = context,
+                                        subject = "YouSnap Profile",
+                                        text = profileUrl,
+                                        chooserTitle = "Share profile via"
+                                    )
+                                },
+                                modifier = Modifier.testTag("menu_share_profile")
                             )
                         }
                     }
@@ -335,7 +331,7 @@ fun UserProfileScreen(
 
                     // Single Follow / Following Button (replaces Edit Profile & Creator Tools)
                     Button(
-                        onClick = { viewModel.toggleFollowUser(targetUsername = username, targetUid = targetUid) },
+                        onClick = { viewModel.toggleFollowUser(targetUsername = cleanUsername, targetUid = targetUid) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (isFollowing) {
                                 MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
@@ -418,7 +414,7 @@ fun UserProfileScreen(
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Photos shared by @$username will show up here.",
+                                        text = "Photos shared by @$cleanUsername will show up here.",
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                         textAlign = TextAlign.Center
@@ -505,7 +501,7 @@ fun UserProfileScreen(
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Reels shared by @$username will show up here.",
+                                        text = "Reels shared by @$cleanUsername will show up here.",
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                         textAlign = TextAlign.Center
@@ -651,6 +647,7 @@ fun UserProfileScreen(
                     isOwner = false,
                     commentsByPostId = homePostCommentsMap,
                     onDismiss = { selectedPhotoIndexForViewer = null },
+                    onDeletePhoto = null,
                     onLikeChanged = { photoId, liked, newCount ->
                         photoLikedStatusMap[photoId] = liked
                         photoLikesMap[photoId] = newCount
@@ -688,11 +685,11 @@ fun UserProfileScreen(
         // Report Profile Bottom Sheet
         if (showReportSheet) {
             ReportPostBottomSheet(
-                postUsername = username,
+                postUsername = cleanUsername,
                 title = "Report Profile",
-                subtitle = "Help us understand the issue with @$username's profile. Your report is anonymous and confidential.",
+                subtitle = "Help us understand the issue with @$cleanUsername's profile. Your report is anonymous and confidential.",
                 onReportSubmit = { reason, details ->
-                    viewModel.reportAccount(username = username, reason = reason, details = details)
+                    viewModel.reportAccount(username = cleanUsername, reason = reason, details = details)
                     showReportSheet = false
                 },
                 onDismissRequest = { showReportSheet = false }

@@ -627,7 +627,7 @@ fun HomeScreen(
                         val displayCommentsCount = maxOf(profilePost.initialComments, commentsForPost.size)
                         val isBookmarked = homePostBookmarked[photoKey] ?: homePostBookmarked[profilePost.id] ?: false
 
-                        val isOwner = currentProfile.username.lowercase() == profilePost.creatorUsername.lowercase()
+                        val isOwner = viewModel.isOwnedByCurrentUser(profilePost.creatorUsername, profilePost.creatorUid)
 
                         val postItem = HomePostItem(
                             id = profilePost.id,
@@ -685,11 +685,7 @@ fun HomeScreen(
                                 ).show()
                             },
                             onProfileClick = {
-                                if (profilePost.creatorUsername == currentProfile.username) {
-                                    onNavigateTo(Screen.Profile)
-                                } else {
-                                    onNavigateTo(Screen.OtherProfile(profilePost.creatorUsername))
-                                }
+                                viewModel.openUserProfile(profilePost.creatorUsername, profilePost.creatorUid)
                             },
                             onPhotoClick = {
                                 selectedPhotoForViewer = profilePost
@@ -698,16 +694,18 @@ fun HomeScreen(
                                 viewModel.clearOpenedHomePost()
                             },
                             isOwner = isOwner,
-                            onDeleteClick = {
-                                viewModel.deletePhotoPost(
-                                    postId = profilePost.firestoreDocId?.takeIf { it.isNotBlank() } ?: profilePost.id,
-                                    imageUrl = profilePost.imageUrl,
-                                    creatorUsername = profilePost.creatorUsername,
-                                    creatorUid = profilePost.creatorUid
-                                ) {
-                                    viewModel.clearOpenedHomePost()
+                            onDeleteClick = if (isOwner) {
+                                {
+                                    viewModel.deletePhotoPost(
+                                        postId = profilePost.firestoreDocId?.takeIf { it.isNotBlank() } ?: profilePost.id,
+                                        imageUrl = profilePost.imageUrl,
+                                        creatorUsername = profilePost.creatorUsername,
+                                        creatorUid = profilePost.creatorUid
+                                    ) {
+                                        viewModel.clearOpenedHomePost()
+                                    }
                                 }
-                            },
+                            } else null,
                             onRequestReport = {
                                 postToReport = postItem
                             }
@@ -850,11 +848,7 @@ fun HomeScreen(
                                         Toast.makeText(context, "Post saved to bookmarks! 📌", Toast.LENGTH_SHORT).show()
                                     },
                                     onProfileClick = {
-                                        if (isPhotoOwner) {
-                                            onNavigateTo(Screen.Profile)
-                                        } else {
-                                            onNavigateTo(Screen.OtherProfile(photo.creatorUsername))
-                                        }
+                                        viewModel.openUserProfile(photo.creatorUsername, photo.creatorUid)
                                     },
                                     onPhotoClick = {
                                         selectedPhotoForViewer = photo.copy(
@@ -919,11 +913,7 @@ fun HomeScreen(
                                         viewModel.incrementReelShares(reel)
                                     },
                                     onProfileClick = {
-                                        if (isReelOwner) {
-                                            onNavigateTo(Screen.Profile)
-                                        } else {
-                                            onNavigateTo(Screen.OtherProfile(reel.creatorUsername))
-                                        }
+                                        viewModel.openUserProfile(reel.creatorUsername, reel.creatorUid)
                                     },
                                     onReelClick = {
                                         onNavigateTo(
@@ -1705,14 +1695,16 @@ fun InstagramFeedPost(
                             fontSize = 13.sp,
                             color = WarmCreamTextPrimary
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (reel.isFollowingCreator) "• Following" else "• Follow",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            color = if (reel.isFollowingCreator) WarmCreamTextSecondary else Color(0xFFE1306C),
-                            modifier = Modifier.clickable { onFollowToggle() }
-                        )
+                        if (!isOwner) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (reel.isFollowingCreator) "• Following" else "• Follow",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                color = if (reel.isFollowingCreator) WarmCreamTextSecondary else Color(0xFFE1306C),
+                                modifier = Modifier.clickable { onFollowToggle() }
+                            )
+                        }
                     }
                     Text(
                         text = reel.audioTitle,
@@ -2369,7 +2361,8 @@ fun StoryPlaybackDialog(
             }
         }
     }
-    val isOwner = !isAdSlide && activeUsername.lowercase() == loggedInUsername.lowercase()
+    val storyOwnerUid = if (!isAdSlide && activeUsername.isNotBlank()) viewModel.resolveUserUid(activeUsername) else ""
+    val isOwner = !isAdSlide && viewModel.isOwnedByCurrentUser(activeUsername, storyOwnerUid)
 
     val viewsCount = resolvedStory?.viewsCount ?: 0
     val likesList = resolvedStory?.likes ?: emptyList()
@@ -2741,11 +2734,7 @@ fun StoryPlaybackDialog(
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
                                     onDismiss()
-                                    if (isOwner) {
-                                        onNavigateTo(Screen.Profile)
-                                    } else {
-                                        onNavigateTo(Screen.OtherProfile(activeUsername))
-                                    }
+                                    viewModel.openUserProfile(activeUsername, storyOwnerUid)
                                 }
                                 .padding(4.dp)
                         ) {
