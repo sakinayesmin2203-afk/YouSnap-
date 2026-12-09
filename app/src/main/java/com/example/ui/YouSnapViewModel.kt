@@ -159,12 +159,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     private val reelCollectionById = java.util.concurrent.ConcurrentHashMap<Int, String>()
     private val userUidByUsername = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val usernameByUid = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val userProfileByUidMap = java.util.concurrent.ConcurrentHashMap<String, ProfileEntity>()
+    val usersByUid = MutableStateFlow<Map<String, ProfileEntity>>(emptyMap())
+    val followedTargetUids = MutableStateFlow<Set<String>>(emptySet())
+    private val followDocRecordsLock = Any()
+    private val cachedFollowRecords = mutableListOf<Triple<String, String, String>>() // (docId, targetUid, targetUsername)
     private val profileLinkByUid = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val photoShareLinkByKey = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val reelShareLinkByKey = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val sessionBackfilledProfileLinkUids = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val storyCreatorUidByDocId = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val storyCreatorUidByOwner = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val viewedStoryDocIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val requestedUserUids = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val monetizedUserIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val nonMonetizedUserIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val sessionLoggedAdViewMediaKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -177,6 +184,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     private var reelsCollectionListener: ListenerRegistration? = null
     private var videosCollectionListener: ListenerRegistration? = null
     private var usersCollectionListener: ListenerRegistration? = null
+    private var targetUserListener: ListenerRegistration? = null
+    private var targetUserListenedUid: String? = null
+    private var followsListener: ListenerRegistration? = null
     private var commentsCollectionListener: ListenerRegistration? = null
     private var reelCommentsCollectionListener: ListenerRegistration? = null
     private var viralExpirationJob: kotlinx.coroutines.Job? = null
@@ -335,6 +345,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         stopListeningToLoginSessions()
         stopListeningToMonetizationStatus()
         stopListeningToFeedAndContent()
+        stopListeningToTargetUserProfile()
+        stopListeningToFollowing()
         viralExpirationJob?.cancel()
         viralExpirationJob = null
         storyListenerRegistration?.remove()
@@ -390,8 +402,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             .distinctBy { if (it.mediaUrl.isNotBlank()) it.mediaUrl else "${it.id}_${it.timestamp}" }
 
         val myStories = allStories.value
-            .filter { isOwnedByCurrentUser(it.ownerUsername, "") }
-            .distinctBy { if (it.mediaUrl.isNotBlank()) it.mediaUrl else "${it.ownerUsername}_${it.storyId}" }
+            .filter { isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid }) }
+            .distinctBy {
+                val uid = it.userId.ifBlank { it.creatorUid }.trim()
+                it.firestoreDocId.ifBlank { uid.ifBlank { "${it.ownerUsername}_${it.storyId}" } }
+            }
 
         photoUploadsCount.value = myPhotos.size
         storiesUploadedCount.value = myStories.size
@@ -454,6 +469,356 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             avatar = doc.getString("avatar")
         )
         return raw.copy(profilePic = resolvedPhoto)
+    }
+
+    private fun registerResolvedUser(
+        uid: String,
+        user: ProfileEntity,
+        isPrivateAccount: Boolean? = null
+    ) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return
+        val cleanUsername = user.username.trim().removePrefix("@").trim()
+        val normalizedUser = user.copy(username = cleanUsername.ifBlank { user.username.trim() })
+        userProfileByUidMap[cleanUid] = normalizedUser
+        val newLower = normalizedUser.username.trim().lowercase()
+        val staleKeys = userUidByUsername.entries
+            .filter { it.value == cleanUid && it.key != newLower }
+            .map { it.key }
+        staleKeys.forEach { userUidByUsername.remove(it) }
+        if (newLower.isNotBlank()) {
+            userUidByUsername[newLower] = cleanUid
+            usernameByUid[cleanUid] = normalizedUser.username.trim()
+        }
+        if (isPrivateAccount != null && newLower.isNotBlank()) {
+            userPrivacyMap.value = userPrivacyMap.value + (newLower to isPrivateAccount)
+        }
+    }
+
+    private fun resolveMatchedUser(uid: String, username: String): ProfileEntity? {
+        val cleanUid = uid.trim()
+        val cleanUsername = username.trim().removePrefix("@").trim()
+        val myUid = activeUserUid()?.trim().orEmpty()
+        if (cleanUid.isNotBlank()) {
+            if (myUid.isNotBlank() && cleanUid == myUid && _profileState.value.username.isNotBlank() && _profileState.value.username != "user") {
+                return userProfileByUidMap[cleanUid] ?: _profileState.value
+            }
+            userProfileByUidMap[cleanUid]?.let { return it }
+        }
+        if (cleanUsername.isNotBlank()) {
+            val lower = cleanUsername.lowercase()
+            userUidByUsername[lower]?.let { mappedUid ->
+                userProfileByUidMap[mappedUid]?.let { return it }
+            }
+            userProfileByUidMap.values.firstOrNull {
+                it.username.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+            }?.let { return it }
+            allUsers.value.firstOrNull {
+                it.username.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+            }?.let { return it }
+            if (myUid.isNotBlank() && _profileState.value.username.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)) {
+                return _profileState.value
+            }
+        }
+        return null
+    }
+
+    fun isFollowingUser(username: String, uid: String = ""): Boolean {
+        val cleanUid = uid.trim()
+        val cleanUsername = username.trim().removePrefix("@").trim()
+        if (cleanUid.isNotBlank()) {
+            if (cleanUid in followedTargetUids.value) return true
+            if (otherUserIsFollowing.value[cleanUid] == true) return true
+            val resolvedName = usernameByUid[cleanUid]?.trim().orEmpty()
+            if (resolvedName.isNotBlank() &&
+                otherUserIsFollowing.value.entries.firstOrNull {
+                    it.key.trim().removePrefix("@").equals(resolvedName, ignoreCase = true)
+                }?.value == true
+            ) {
+                return true
+            }
+        }
+        if (cleanUsername.isNotBlank()) {
+            if (otherUserIsFollowing.value.entries.firstOrNull {
+                    it.key.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+                }?.value == true
+            ) {
+                return true
+            }
+            val mappedUid = userUidByUsername[cleanUsername.lowercase()]?.trim().orEmpty()
+            if (mappedUid.isNotBlank() && mappedUid in followedTargetUids.value) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun storyDocIdForUid(uid: String, timestamp: Long = 0L): String {
+        val safeUid = uid.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_").take(80)
+        return when {
+            safeUid.isNotBlank() && timestamp > 0L -> "story_${safeUid}_${timestamp}"
+            safeUid.isNotBlank() -> "story_${safeUid}"
+            timestamp > 0L -> "story_user_${timestamp}"
+            else -> "story_user"
+        }
+    }
+
+    private fun storyOwnerKey(story: StoryModel): String {
+        val uid = story.userId.ifBlank { story.creatorUid }.trim()
+        return if (uid.isNotBlank()) {
+            "uid:$uid"
+        } else {
+            "uname:${story.ownerUsername.trim().removePrefix("@").lowercase()}"
+        }
+    }
+
+    private fun ensureUsersLoadedForUids(uids: Collection<String>) {
+        val missing = uids.map { it.trim() }
+            .filter { it.isNotBlank() && !userProfileByUidMap.containsKey(it) && requestedUserUids.add(it) }
+            .distinct()
+        if (missing.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            var anyLoaded = false
+            for (uid in missing.take(30)) {
+                try {
+                    val doc = withTimeoutOrNull(4000L) {
+                        awaitTask(db.collection("users").document(uid).get(Source.SERVER))
+                    } ?: withTimeoutOrNull(4000L) {
+                        awaitTask(db.collection("users").document(uid).get())
+                    }
+                    if (doc != null && doc.exists()) {
+                        val docStatus = doc.getString("status")?.trim().orEmpty()
+                        val isDeleted = doc.getBoolean("isDeleted") == true ||
+                            doc.getBoolean("deleted") == true ||
+                            docStatus.equals("Deleted", ignoreCase = true)
+                        if (!isDeleted) {
+                            val user = extractUserProfileFromDoc(doc)
+                            updateUserMonetizationStatusCache(doc, user)
+                            if (user != null) {
+                                registerResolvedUser(doc.id, user, doc.getBoolean("isPrivateAccount"))
+                                anyLoaded = true
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+            if (anyLoaded) {
+                withContext(Dispatchers.Main) {
+                    usersByUid.value = userProfileByUidMap.toMap()
+                    reconcileContentWithUsers()
+                }
+            }
+        }
+    }
+
+    private fun cleanupPreviousStoriesForUser(uid: String, keepDocId: String) {
+        if (uid.isBlank() || keepDocId.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val refs = linkedMapOf<String, DocumentReference>()
+                try {
+                    val byUserId = awaitTask(db.collection("stories").whereEqualTo("userId", uid).get())
+                    byUserId.documents.filter { it.id != keepDocId }.forEach { refs[it.reference.path] = it.reference }
+                } catch (_: Exception) {}
+                try {
+                    val byCreatorUid = awaitTask(db.collection("stories").whereEqualTo("creatorUid", uid).get())
+                    byCreatorUid.documents.filter { it.id != keepDocId }.forEach { refs[it.reference.path] = it.reference }
+                } catch (_: Exception) {}
+                refs.values.forEach { ref ->
+                    try { awaitTask(ref.delete()) } catch (_: Exception) {}
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun reconcileContentWithUsers() {
+        var photosChanged = false
+        val updatedPhotos = personalPhotosState.value.map { photo ->
+            val matched = resolveMatchedUser(photo.creatorUid, photo.creatorUsername) ?: return@map photo
+            val nextUsername = matched.username.takeIf { it.isNotBlank() && it != "user" } ?: photo.creatorUsername
+            val nextName = matched.name.takeIf { it.isNotBlank() } ?: photo.creatorName.ifBlank { nextUsername }
+            val nextAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+            if (nextUsername != photo.creatorUsername || nextName != photo.creatorName || nextAvatar != photo.creatorAvatar) {
+                photosChanged = true
+                photo.copy(
+                    creatorUsername = nextUsername,
+                    creatorName = nextName,
+                    creatorAvatar = nextAvatar
+                )
+            } else {
+                photo
+            }
+        }
+        if (photosChanged) {
+            personalPhotosState.value = updatedPhotos
+            savePersonalPhotosToPrefs()
+        }
+        selectedHomePost.value?.let { opened ->
+            val matched = resolveMatchedUser(opened.creatorUid, opened.creatorUsername)
+            if (matched != null) {
+                val nextUsername = matched.username.takeIf { it.isNotBlank() && it != "user" } ?: opened.creatorUsername
+                val nextName = matched.name.takeIf { it.isNotBlank() } ?: opened.creatorName.ifBlank { nextUsername }
+                val nextAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+                if (nextUsername != opened.creatorUsername || nextName != opened.creatorName || nextAvatar != opened.creatorAvatar) {
+                    selectedHomePost.value = opened.copy(
+                        creatorUsername = nextUsername,
+                        creatorName = nextName,
+                        creatorAvatar = nextAvatar
+                    )
+                }
+            }
+        }
+
+        fun reconcileReel(reel: ReelEntity): ReelEntity {
+            val matched = resolveMatchedUser(reel.creatorUid, reel.creatorUsername)
+            val nextUsername = matched?.username?.takeIf { it.isNotBlank() && it != "user" } ?: reel.creatorUsername
+            val nextName = matched?.name?.takeIf { it.isNotBlank() } ?: reel.creatorName.ifBlank { nextUsername }
+            val nextAvatar = if (matched != null) {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+            } else {
+                reel.creatorProfilePic
+            }
+            val nextFollowing = isFollowingUser(nextUsername, reel.creatorUid)
+            return if (nextUsername != reel.creatorUsername ||
+                nextName != reel.creatorName ||
+                nextAvatar != reel.creatorProfilePic ||
+                nextFollowing != reel.isFollowingCreator
+            ) {
+                reel.copy(
+                    creatorUsername = nextUsername,
+                    creatorName = nextName,
+                    creatorProfilePic = nextAvatar,
+                    isFollowingCreator = nextFollowing
+                )
+            } else {
+                reel
+            }
+        }
+
+        cachedRemoteReels = cachedRemoteReels.map(::reconcileReel)
+        cachedRemoteVideos = cachedRemoteVideos.map(::reconcileReel)
+        var reelsChanged = false
+        val updatedReels = _reelsState.value.map { reel ->
+            val reconciled = reconcileReel(reel)
+            if (reconciled != reel) reelsChanged = true
+            reconciled
+        }
+        if (reelsChanged) {
+            _reelsState.value = updatedReels
+            saveReelsToPrefs()
+        }
+        selectedReelForPreview.value?.let { preview ->
+            val reconciled = reconcileReel(preview)
+            if (reconciled != preview) selectedReelForPreview.value = reconciled
+        }
+
+        var storiesChanged = false
+        val updatedStories = allStories.value.map { story ->
+            val uid = story.userId.ifBlank { story.creatorUid }
+            val matched = resolveMatchedUser(uid, story.ownerUsername) ?: return@map story
+            val nextUsername = matched.username.takeIf { it.isNotBlank() && it != "user" } ?: story.ownerUsername
+            val nextName = matched.name.takeIf { it.isNotBlank() } ?: story.ownerName.ifBlank { nextUsername }
+            val nextAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+            if (nextUsername != story.ownerUsername || nextName != story.ownerName || nextAvatar != story.ownerAvatar) {
+                storiesChanged = true
+                story.copy(
+                    ownerUsername = nextUsername,
+                    ownerName = nextName,
+                    ownerAvatar = nextAvatar
+                )
+            } else {
+                story
+            }
+        }
+        if (storiesChanged) {
+            allStories.value = updatedStories
+            saveStoriesToPrefs()
+        }
+        currentStoryState.value?.let { activeStory ->
+            val uid = activeStory.userId.ifBlank { activeStory.creatorUid }
+            val matched = resolveMatchedUser(uid, activeStory.ownerUsername)
+            if (matched != null) {
+                val nextUsername = matched.username.takeIf { it.isNotBlank() && it != "user" } ?: activeStory.ownerUsername
+                val nextName = matched.name.takeIf { it.isNotBlank() } ?: activeStory.ownerName.ifBlank { nextUsername }
+                val nextAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+                if (nextUsername != activeStory.ownerUsername || nextName != activeStory.ownerName || nextAvatar != activeStory.ownerAvatar) {
+                    currentStoryState.value = activeStory.copy(
+                        ownerUsername = nextUsername,
+                        ownerName = nextName,
+                        ownerAvatar = nextAvatar
+                    )
+                }
+            }
+        }
+
+        var homeCommentsChanged = false
+        val updatedHomeComments = homePostComments.value.mapValues { (_, list) ->
+            list.map { c ->
+                val matched = resolveMatchedUser(c.userUid, c.username) ?: return@map c
+                val nextUsername = matched.username.takeIf { it.isNotBlank() && it != "user" } ?: c.username
+                val nextName = matched.name.takeIf { it.isNotBlank() } ?: c.displayName
+                val nextAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+                if (nextUsername != c.username || nextName != c.displayName || nextAvatar != c.userAvatar) {
+                    homeCommentsChanged = true
+                    c.copy(username = nextUsername, displayName = nextName, userAvatar = nextAvatar)
+                } else c
+            }
+        }
+        if (homeCommentsChanged) {
+            homePostComments.value = updatedHomeComments
+            saveHomeCommentsToPrefs()
+        }
+
+        var reelCommentsChanged = false
+        val updatedReelComments = reelCommentsByReelId.value.mapValues { (_, list) ->
+            list.map { c ->
+                val matched = resolveMatchedUser(c.userUid, c.username) ?: return@map c
+                val nextUsername = matched.username.takeIf { it.isNotBlank() && it != "user" } ?: c.username
+                val nextName = matched.name.takeIf { it.isNotBlank() } ?: c.displayName
+                val nextAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+                if (nextUsername != c.username || nextName != c.displayName || nextAvatar != c.userAvatar) {
+                    reelCommentsChanged = true
+                    c.copy(username = nextUsername, displayName = nextName, userAvatar = nextAvatar)
+                } else c
+            }
+        }
+        if (reelCommentsChanged) {
+            reelCommentsByReelId.value = updatedReelComments
+            activeCommentsReelId?.let { activeId ->
+                activeReelComments.value = updatedReelComments[activeId].orEmpty()
+            }
+            saveReelCommentsToPrefs()
+        }
+
+        var notifsChanged = false
+        val updatedNotifs = notifications.value.map { n ->
+            if (n.type == "admin_message" || n.type == "broadcast") return@map n
+            val matched = resolveMatchedUser(n.senderUid, n.username)
+            val nextUsername = matched?.username?.takeIf { it.isNotBlank() && it != "user" } ?: n.username
+            val nextName = matched?.name?.takeIf { it.isNotBlank() } ?: n.senderName.ifBlank { nextUsername }
+            val nextAvatar = if (matched != null) ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic) else n.userAvatarUrl
+            val nextFollowBack = isFollowingUser(nextUsername, n.senderUid) || n.isFollowingBack
+            if (nextUsername != n.username || nextName != n.senderName || nextAvatar != n.userAvatarUrl || nextFollowBack != n.isFollowingBack) {
+                notifsChanged = true
+                n.copy(
+                    username = nextUsername,
+                    senderName = nextName,
+                    userAvatarUrl = nextAvatar,
+                    isFollowingBack = nextFollowBack
+                )
+            } else n
+        }
+        if (notifsChanged) {
+            notifications.value = updatedNotifs
+        }
+
+        val currentSearchQuery = searchQuery.value
+        if (currentSearchQuery.isNotBlank()) {
+            searchResultUsers.value = allUsers.value.filter {
+                it.username.contains(currentSearchQuery, ignoreCase = true) ||
+                    it.name.contains(currentSearchQuery, ignoreCase = true)
+            }
+        }
     }
 
     private fun resolveCurrentUserRemotePhotoUrl(): String {
@@ -662,24 +1027,64 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             if (usersCollectionListener == null) {
                 startListeningToUsers()
             }
-            db.collection("users").limit(100).get().addOnSuccessListener { snapshot ->
-                val users = snapshot.documents.mapNotNull { doc ->
-                    val user = extractUserProfileFromDoc(doc)
-                    updateUserMonetizationStatusCache(doc, user)
-                    user
+            db.collection("users").limit(500).get(com.google.firebase.firestore.Source.SERVER)
+                .addOnSuccessListener { snapshot ->
+                    val users = snapshot.documents.mapNotNull { doc ->
+                        val docStatus = doc.getString("status")?.trim().orEmpty()
+                        val isDeletedUser = doc.getBoolean("isDeleted") == true ||
+                            doc.getBoolean("deleted") == true ||
+                            docStatus.equals("Deleted", ignoreCase = true)
+                        if (isDeletedUser) {
+                            userProfileByUidMap.remove(doc.id)
+                            return@mapNotNull null
+                        }
+                        val user = extractUserProfileFromDoc(doc)
+                        updateUserMonetizationStatusCache(doc, user)
+                        if (user != null) {
+                            registerResolvedUser(doc.id, user, doc.getBoolean("isPrivateAccount"))
+                        }
+                        user
+                    }
+                    usersByUid.value = userProfileByUidMap.toMap()
+                    allUsers.value = users
+                    reconcileContentWithUsers()
                 }
-                allUsers.value = users
-            }
+                .addOnFailureListener {
+                    db.collection("users").limit(500).get().addOnSuccessListener { snapshot ->
+                        val users = snapshot.documents.mapNotNull { doc ->
+                            val docStatus = doc.getString("status")?.trim().orEmpty()
+                            val isDeletedUser = doc.getBoolean("isDeleted") == true ||
+                                doc.getBoolean("deleted") == true ||
+                                docStatus.equals("Deleted", ignoreCase = true)
+                            if (isDeletedUser) return@mapNotNull null
+                            val user = extractUserProfileFromDoc(doc)
+                            updateUserMonetizationStatusCache(doc, user)
+                            if (user != null) {
+                                registerResolvedUser(doc.id, user, doc.getBoolean("isPrivateAccount"))
+                            }
+                            user
+                        }
+                        usersByUid.value = userProfileByUidMap.toMap()
+                        allUsers.value = users
+                        reconcileContentWithUsers()
+                    }
+                }
         } catch (e: Throwable) {
             android.util.Log.e("YouSnapViewModel", "fetchAllUsers safe: ${e.message}")
         }
     }
 
-    fun fetchTargetUserProfile(username: String, knownUid: String = "") {
-        val cleanUsername = username.trim().removePrefix("@")
-        val cleanUid = knownUid.trim().ifBlank { resolveUserUid(cleanUsername) }
+    fun stopListeningToTargetUserProfile() {
+        targetUserListener?.remove()
+        targetUserListener = null
+        targetUserListenedUid = null
+    }
+
+    fun startListeningToTargetUserProfile(username: String, knownUid: String = "") {
+        val cleanUsername = username.trim().removePrefix("@").trim()
+        val initialUid = knownUid.trim().ifBlank { resolveUserUid(cleanUsername) }
         try {
-            fun mergeUserDoc(doc: DocumentSnapshot) {
+            fun applyTargetDoc(doc: DocumentSnapshot) {
                 if (!doc.exists()) return
                 val docStatus = doc.getString("status")?.trim().orEmpty()
                 val isDeletedUser = doc.getBoolean("isDeleted") == true ||
@@ -688,24 +1093,100 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 if (isDeletedUser) return
                 val user = extractUserProfileFromDoc(doc) ?: return
                 updateUserMonetizationStatusCache(doc, user)
-                val resolvedUname = user.username.trim()
-                allUsers.value = (allUsers.value.filterNot {
-                    resolvedUname.isNotBlank() && it.username.equals(resolvedUname, ignoreCase = true)
-                } + user)
+                registerResolvedUser(doc.id, user, doc.getBoolean("isPrivateAccount"))
+                usersByUid.value = userProfileByUidMap.toMap()
+                val updatedMap = userProfileByUidMap.values.toList()
+                val existingOthers = allUsers.value.filterNot { existing ->
+                    val existingUid = resolveUserUid(existing.username)
+                    (existingUid.isNotBlank() && existingUid == doc.id) ||
+                        existing.username.trim().equals(user.username.trim(), ignoreCase = true) ||
+                        (cleanUsername.isNotBlank() && existing.username.trim().equals(cleanUsername, ignoreCase = true))
+                }
+                allUsers.value = (existingOthers + user).distinctBy {
+                    resolveUserUid(it.username).ifBlank { it.username.lowercase() }
+                }.ifEmpty { updatedMap }
+                reconcileContentWithUsers()
             }
 
-            if (cleanUid.isNotBlank()) {
-                db.collection("users").document(cleanUid).get()
-                    .addOnSuccessListener { doc -> mergeUserDoc(doc) }
-            } else if (cleanUsername.isNotBlank()) {
-                db.collection("users").whereEqualTo("username", cleanUsername).limit(1).get()
-                    .addOnSuccessListener { snap ->
-                        snap.documents.firstOrNull()?.let { mergeUserDoc(it) }
+            fun attachDocListener(uid: String) {
+                if (uid.isBlank()) return
+                if (targetUserListenedUid != uid || targetUserListener == null) {
+                    targetUserListener?.remove()
+                    targetUserListenedUid = uid
+                    targetUserListener = db.collection("users").document(uid)
+                        .addSnapshotListener { snap, _ ->
+                            if (snap != null && snap.exists()) {
+                                applyTargetDoc(snap)
+                            }
+                        }
+                }
+                db.collection("users").document(uid).get(com.google.firebase.firestore.Source.SERVER)
+                    .addOnSuccessListener { doc -> applyTargetDoc(doc) }
+                    .addOnFailureListener {
+                        db.collection("users").document(uid).get().addOnSuccessListener { doc -> applyTargetDoc(doc) }
                     }
             }
+
+            if (initialUid.isNotBlank()) {
+                attachDocListener(initialUid)
+            } else if (cleanUsername.isNotBlank()) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    var resolvedUid = ""
+                    try {
+                        val mapDoc = withTimeoutOrNull(4000L) {
+                            awaitTask(db.collection("usernames").document(cleanUsername.lowercase()).get())
+                        }
+                        resolvedUid = mapDoc?.getString("uid")?.trim().orEmpty()
+                    } catch (_: Exception) {}
+
+                    if (resolvedUid.isBlank()) {
+                        val queries = listOf(
+                            db.collection("users").whereEqualTo("usernameLower", cleanUsername.lowercase()).limit(1),
+                            db.collection("users").whereEqualTo("username", cleanUsername).limit(1),
+                            db.collection("users").whereEqualTo("username", cleanUsername.lowercase()).limit(1)
+                        )
+                        for (q in queries) {
+                            try {
+                                val snap = withTimeoutOrNull(4000L) { awaitTask(q.get(com.google.firebase.firestore.Source.SERVER)) }
+                                    ?: withTimeoutOrNull(4000L) { awaitTask(q.get()) }
+                                val doc = snap?.documents?.firstOrNull()
+                                if (doc != null) {
+                                    resolvedUid = doc.id
+                                    withContext(Dispatchers.Main) { applyTargetDoc(doc) }
+                                    break
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+
+                    if (resolvedUid.isBlank()) {
+                        try {
+                            val allSnap = withTimeoutOrNull(5000L) {
+                                awaitTask(db.collection("users").limit(500).get(com.google.firebase.firestore.Source.SERVER))
+                            }
+                            val matchedDoc = allSnap?.documents?.firstOrNull { d ->
+                                d.getString("username")?.trim()?.removePrefix("@")
+                                    .equals(cleanUsername, ignoreCase = true)
+                            }
+                            if (matchedDoc != null) {
+                                resolvedUid = matchedDoc.id
+                                withContext(Dispatchers.Main) { applyTargetDoc(matchedDoc) }
+                            }
+                        } catch (_: Exception) {}
+                    }
+
+                    if (resolvedUid.isNotBlank()) {
+                        withContext(Dispatchers.Main) { attachDocListener(resolvedUid) }
+                    }
+                }
+            }
         } catch (e: Throwable) {
-            android.util.Log.w("YouSnapViewModel", "fetchTargetUserProfile safe: ${e.message}")
+            android.util.Log.w("YouSnapViewModel", "startListeningToTargetUserProfile safe: ${e.message}")
         }
+    }
+
+    fun fetchTargetUserProfile(username: String, knownUid: String = "") {
+        startListeningToTargetUserProfile(username, knownUid)
     }
 
     private fun listenToAuthChanges() {
@@ -845,6 +1326,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     private fun restoreCachedProfileImmediate() {
         val uid = auth.currentUser?.uid ?: prefs.getString("active_user_uid", null)
         val email = auth.currentUser?.email ?: prefs.getString("active_user_email", null)
+        if (!uid.isNullOrBlank()) {
+            restoreCachedFollowingImmediate(uid)
+        }
         val cached = loadProfileFromPrefs(uid, email)
         if (cached != null) {
             val migratedPin = if (cached.appPin.isNotBlank() && !SecurityUtils.isHashedPin(cached.appPin)) {
@@ -854,6 +1338,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 cached.copy(appPin = migratedPin).also { saveProfileToPrefs(it, uid) }
             } else cached
             _profileState.value = normalizedCached
+            if (!uid.isNullOrBlank()) {
+                registerResolvedUser(uid, normalizedCached)
+                usersByUid.value = userProfileByUidMap.toMap()
+            }
             _settingsState.value = _settingsState.value.copy(
                 appPin = normalizedCached.appPin,
                 isPinEnabled = normalizedCached.isPinEnabled
@@ -936,6 +1424,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             rawResolvedProfile.copy(appPin = finalPinHash)
                         } else rawResolvedProfile
 
+                        registerResolvedUser(uid, resolvedProfile, doc.getBoolean("isPrivateAccount"))
+                        usersByUid.value = userProfileByUidMap.toMap()
                         _profileState.value = resolvedProfile
                         _settingsState.value = _settingsState.value.copy(
                             appPin = resolvedProfile.appPin,
@@ -947,13 +1437,29 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         saveProfileToPrefs(resolvedProfile, uid)
                         loadProfileVisitsFromPrefs()
                         recalculateCreatorStats()
+                        reconcileContentWithUsers()
 
                         val currentAuthUid = auth.currentUser?.uid
-                        if (currentAuthUid == uid &&
-                            (doc.getString("uid").isNullOrBlank() || doc.getString("userId").isNullOrBlank())
-                        ) {
-                            db.collection("users").document(uid)
-                                .set(mapOf("uid" to uid, "userId" to uid), SetOptions.merge())
+                        val cleanLower = resolvedProfile.username.trim().lowercase()
+                        if (currentAuthUid == uid) {
+                            val backfillMap = mutableMapOf<String, Any>()
+                            if (doc.getString("uid").isNullOrBlank()) backfillMap["uid"] = uid
+                            if (doc.getString("userId").isNullOrBlank()) backfillMap["userId"] = uid
+                            if (cleanLower.isNotBlank() && doc.getString("usernameLower").isNullOrBlank()) {
+                                backfillMap["usernameLower"] = cleanLower
+                            }
+                            if (backfillMap.isNotEmpty()) {
+                                db.collection("users").document(uid).set(backfillMap, SetOptions.merge())
+                            }
+                            if (cleanLower.isNotBlank()) {
+                                viewModelScope.launch(Dispatchers.IO) {
+                                    claimUsernameIndex(
+                                        uid = uid,
+                                        username = resolvedProfile.username.trim(),
+                                        email = resolvedProfile.email
+                                    )
+                                }
+                            }
                         }
                     }
                 } else {
@@ -964,32 +1470,38 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         !isAccountCreationInProgress &&
                         !prefs.getBoolean("pending_logout_signout", false)
                     ) {
-                        val baseProfile = _profileState.value.let { current ->
+                        viewModelScope.launch {
+                            val current = _profileState.value
                             val authEmail = auth.currentUser?.email?.trim()?.lowercase().orEmpty()
                             val authName = auth.currentUser?.displayName?.trim().orEmpty()
                             val resolvedEmail = current.email.ifBlank { authEmail }
-                            val fallbackUsername = resolvedEmail.substringBefore("@").lowercase()
+                            val fallbackBase = resolvedEmail.substringBefore("@").lowercase()
                                 .replace(Regex("[^a-z0-9_]"), "")
                                 .ifEmpty { "user" }
-                                .take(50)
-                            current.copy(
+                                .take(40)
+                            val desiredUsername = current.username.takeIf { it.isNotBlank() && it != "user" }
+                                ?: fallbackBase
+                            val uniqueUsername = resolveAvailableUsername(desiredUsername, uid)
+                            val baseProfile = current.copy(
                                 id = if (current.id == 0 || current.id == 1) uid.hashCode() else current.id,
                                 name = current.name.takeIf { it.isNotBlank() && it != "User" }
-                                    ?: authName.ifBlank { fallbackUsername },
-                                username = current.username.takeIf { it.isNotBlank() && it != "user" }
-                                    ?: fallbackUsername,
+                                    ?: authName.ifBlank { uniqueUsername },
+                                username = uniqueUsername,
                                 email = resolvedEmail
                             )
-                        }
-                        db.collection("users").document(uid)
-                            .set(buildUserDocMap(baseProfile, uid), SetOptions.merge())
-                            .addOnSuccessListener {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    awaitTask(db.collection("users").document(uid).set(buildUserDocMap(baseProfile, uid), SetOptions.merge()))
+                                    claimUsernameIndex(uid, uniqueUsername, resolvedEmail)
+                                }
+                                registerResolvedUser(uid, baseProfile)
+                                usersByUid.value = userProfileByUidMap.toMap()
                                 _profileState.value = baseProfile
                                 saveProfileToPrefs(baseProfile, uid)
-                            }
-                            .addOnFailureListener { e ->
+                            } catch (e: Exception) {
                                 android.util.Log.w("YouSnapViewModel", "Create users/{uid} notice: ${e.message}")
                             }
+                        }
                     }
                 }
             }
@@ -1097,16 +1609,21 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             stopListeningToLoginSessions()
             stopListeningToMonetizationStatus()
             stopListeningToFeedAndContent()
+            stopListeningToTargetUserProfile()
+            stopListeningToFollowing()
             lastDeviceDocSyncUid = null
             lastDeviceDocSyncAtMs = 0L
             loginDevices.value = emptyList()
             sessionLoggedAdViewMediaKeys.clear()
+            viewedStoryDocIds.clear()
             AdMobRevenueTracker.clearActiveMediaContext()
             AdMobRevenueTracker.setFallbackViewerUid(null)
             _accountRestrictionState.value = AccountRestrictionState()
             notifications.value = emptyList()
             unreadNotificationsCount.value = 0
             otherUserIsFollowing.value = emptyMap()
+            followedTargetUids.value = emptySet()
+            synchronized(followDocRecordsLock) { cachedFollowRecords.clear() }
             currentUser.value = null
             _profileState.value = ProfileEntity(name = "User", username = "user")
             myFollowersCount.value = 0
@@ -1199,6 +1716,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             "userId" to uid,
             "name" to safeName,
             "username" to safeUsername,
+            "usernameLower" to safeUsername.lowercase(),
             "bio" to profile.bio.take(300),
             "photoURL" to remotePhoto,
             "profilePic" to remotePhoto,
@@ -1227,12 +1745,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             activeUserUid()?.takeIf { it.isNotBlank() }?.let { return it }
         }
         userUidByUsername[key]?.takeIf { it.isNotBlank() }?.let { return it }
+        userProfileByUidMap.entries.firstOrNull {
+            it.value.username.trim().removePrefix("@").equals(clean, ignoreCase = true)
+        }?.key?.let { return it }
         personalPhotosState.value.firstOrNull {
             it.creatorUsername.equals(clean, ignoreCase = true) && it.creatorUid.isNotBlank()
         }?.creatorUid?.let { return it }
         _reelsState.value.firstOrNull {
             it.creatorUsername.equals(clean, ignoreCase = true) && it.creatorUid.isNotBlank()
         }?.creatorUid?.let { return it }
+        allStories.value.firstOrNull {
+            it.ownerUsername.equals(clean, ignoreCase = true) && it.userId.ifBlank { it.creatorUid }.isNotBlank()
+        }?.let { return it.userId.ifBlank { it.creatorUid } }
         return null
     }
 
@@ -1315,8 +1839,13 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             ?: _reelsState.value.firstOrNull { it.creatorUid == cleanId && it.creatorUsername.isNotBlank() }?.creatorUsername
 
         if (!cachedUsername.isNullOrBlank()) {
+            val cachedUid = if (usernameByUid.containsKey(cleanId) || userProfileByUidMap.containsKey(cleanId)) {
+                cleanId
+            } else {
+                resolveUidForUsername(cachedUsername).orEmpty()
+            }
             clearOpenedHomePost()
-            navigateTo(Screen.OtherProfile(cachedUsername))
+            navigateTo(Screen.OtherProfile(cachedUsername, cachedUid))
             return
         }
 
@@ -1325,6 +1854,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 if (doc.exists()) {
                     val user = extractUserProfileFromDoc(doc)
                     updateUserMonetizationStatusCache(doc, user)
+                    if (user != null) {
+                        registerResolvedUser(doc.id, user, doc.getBoolean("isPrivateAccount"))
+                    }
                     val resolvedUsername = user?.username?.takeIf { it.isNotBlank() }
                         ?: doc.getString("username")?.takeIf { it.isNotBlank() }
                         ?: cleanId
@@ -1332,7 +1864,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     if (doc.id == myUid || (myUsername.isNotBlank() && resolvedUsername.equals(myUsername, ignoreCase = true))) {
                         navigateTo(Screen.Profile)
                     } else {
-                        navigateTo(Screen.OtherProfile(resolvedUsername))
+                        navigateTo(Screen.OtherProfile(resolvedUsername, doc.id))
                     }
                 } else {
                     db.collection("users").whereEqualTo("username", cleanId).limit(1).get()
@@ -1341,9 +1873,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             if (matchedDoc != null) {
                                 val user = extractUserProfileFromDoc(matchedDoc)
                                 updateUserMonetizationStatusCache(matchedDoc, user)
+                                if (user != null) {
+                                    registerResolvedUser(matchedDoc.id, user, matchedDoc.getBoolean("isPrivateAccount"))
+                                }
                                 val resolvedUsername = user?.username?.takeIf { it.isNotBlank() } ?: cleanId
                                 clearOpenedHomePost()
-                                navigateTo(Screen.OtherProfile(resolvedUsername))
+                                navigateTo(Screen.OtherProfile(resolvedUsername, matchedDoc.id))
                             } else {
                                 clearOpenedHomePost()
                                 navigateTo(Screen.OtherProfile(cleanId))
@@ -1384,16 +1919,25 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 val fixedUrl = com.example.data.CdnConfig.getFullMediaUrl(rawUrl)
                 val ts = doc.getLong("timestamp") ?: doc.getString("id")?.toLongOrNull() ?: 0L
                 val id = doc.getString("id") ?: ts.takeIf { it > 0L }?.toString() ?: doc.id
-                val uname = doc.getString("username")?.takeIf { it.isNotBlank() && it != "user" } ?: "user"
-                val matchedUser = allUsers.value.firstOrNull { it.username.equals(uname, ignoreCase = true) }
-                val display = doc.getString("name")?.takeIf { it.isNotBlank() }
-                    ?: matchedUser?.name?.takeIf { it.isNotBlank() }
+                val rawUname = doc.getString("username")?.takeIf { it.isNotBlank() && it != "user" } ?: "user"
+                val creatorUid = doc.getString("creatorUid") ?: doc.getString("userId") ?: ""
+                val matchedUser = resolveMatchedUser(creatorUid, rawUname)
+                if (matchedUser == null && creatorUid.isNotBlank()) {
+                    ensureUsersLoadedForUids(listOf(creatorUid))
+                }
+                val uname = matchedUser?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawUname
+                val display = matchedUser?.name?.takeIf { it.isNotBlank() }
+                    ?: doc.getString("name")?.takeIf { it.isNotBlank() }
                     ?: uname
-                val avatar = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
-                    photoURL = matchedUser?.profilePic,
-                    profilePic = doc.getString("creatorAvatar"),
-                    avatar = doc.getString("photoURL")
-                )
+                val avatar = if (matchedUser != null) {
+                    ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedUser.profilePic)
+                } else {
+                    ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+                        photoURL = doc.getString("photoURL"),
+                        profilePic = doc.getString("creatorAvatar"),
+                        avatar = doc.getString("avatar")
+                    )
+                }
                 val shareLink = doc.getString("shareLink")?.takeIf { it.isNotBlank() }
                     ?: DeepLinkHelper.buildPostUrl(doc.id)
                 val photo = FullScreenPhotoData(
@@ -1403,7 +1947,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     creatorName = display,
                     creatorUsername = uname,
                     creatorAvatar = avatar,
-                    creatorUid = doc.getString("creatorUid") ?: doc.getString("userId") ?: "",
+                    creatorUid = creatorUid,
                     initialLikes = (doc.getLong("likesCount") ?: 0L).toInt().coerceAtLeast(0),
                     initialComments = (doc.getLong("commentsCount") ?: 0L).toInt().coerceAtLeast(0),
                     initialIsLiked = false,
@@ -1868,9 +2412,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 val creatorAvatar = resolveCurrentUserRemotePhotoUrl()
                 val resolvedCategory = if (isVideo) category.ifBlank { "Entertainment" } else category.ifBlank { "Photo" }
                 val resolvedAudioTitle = songTitle.ifBlank { "Original Audio" }
-                val validStoryIdRegex = Regex("^[a-zA-Z0-9_\\-.@ ]{1,128}$")
-                var firestoreDocId = when {
-                    isStory -> if (validStoryIdRegex.matches(ownerUsername)) ownerUsername else "story_${creatorUid}"
+                val firestoreDocId = when {
+                    isStory -> storyDocIdForUid(creatorUid, timestamp)
                     !isVideo -> "post_${safeOwner}_${timestamp}"
                     else -> "reel_${safeOwner}_${timestamp}"
                 }
@@ -1887,7 +2430,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
                 b2UploadProgress.value = 0.95f
 
-                var itemShareLink = when {
+                val itemShareLink = when {
                     isStory -> ""
                     !isVideo -> DeepLinkHelper.buildPostUrl(firestoreDocId)
                     else -> DeepLinkHelper.buildReelUrl(firestoreDocId)
@@ -1901,6 +2444,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         "creatorUid" to creatorUid,
                         "username" to ownerUsername,
                         "ownerUsername" to ownerUsername,
+                        "ownerName" to displayName,
+                        "ownerAvatar" to creatorAvatar,
                         "name" to displayName,
                         "creatorAvatar" to creatorAvatar,
                         "photoURL" to creatorAvatar,
@@ -1982,21 +2527,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
 
-                var syncOutcome = syncDocumentToFirestoreDetailed(
+                val syncOutcome = syncDocumentToFirestoreDetailed(
                     collection = targetCollection,
                     docId = firestoreDocId,
                     data = buildFirestorePayload(firestoreDocId, itemShareLink)
                 )
-
-                // If stories/{ownerUsername} collided with an older doc owned by a different UID, write to stories/story_{uid}
-                if (isStory && !syncOutcome.synced && syncOutcome.isPermanentError && firestoreDocId != "story_${creatorUid}") {
-                    firestoreDocId = "story_${creatorUid}"
-                    syncOutcome = syncDocumentToFirestoreDetailed(
-                        collection = targetCollection,
-                        docId = firestoreDocId,
-                        data = buildFirestorePayload(firestoreDocId, itemShareLink)
-                    )
-                }
 
                 if (!syncOutcome.synced) {
                     recentlyUploadedUrls.remove(confirmedMediaUrl)
@@ -2009,9 +2544,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
                 // Confirmed saved on server -> Update local state & feeds
                 if (isStory) {
+                    storyCreatorUidByDocId[firestoreDocId] = creatorUid
+                    storyCreatorUidByOwner[ownerUsername.trim().lowercase()] = creatorUid
                     val newStory = StoryModel(
                         storyId = timestamp.toString(),
+                        userId = creatorUid,
+                        creatorUid = creatorUid,
                         ownerUsername = ownerUsername,
+                        ownerName = displayName,
+                        ownerAvatar = creatorAvatar,
                         mediaUrl = confirmedMediaUrl,
                         mediaType = if (isVideo) "video" else "image",
                         caption = caption,
@@ -2020,8 +2561,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         timestamp = timestamp,
                         firestoreDocId = firestoreDocId
                     )
-                    allStories.value = listOf(newStory) + allStories.value.filter { !it.ownerUsername.equals(ownerUsername, ignoreCase = true) }
+                    allStories.value = listOf(newStory) + allStories.value.filterNot { existing ->
+                        val existingUid = existing.userId.ifBlank { existing.creatorUid }.trim()
+                        (existingUid.isNotBlank() && existingUid == creatorUid) ||
+                            (existing.firestoreDocId.isNotBlank() && existing.firestoreDocId == firestoreDocId) ||
+                            (existingUid.isBlank() && existing.ownerUsername.equals(ownerUsername, ignoreCase = true))
+                    }
                     saveStoriesToPrefs()
+                    cleanupPreviousStoriesForUser(creatorUid, firestoreDocId)
                 } else if (!isVideo) {
                     photoShareLinkByKey[firestoreDocId] = itemShareLink
                     photoShareLinkByKey[timestamp.toString()] = itemShareLink
@@ -2650,7 +3197,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         if (usersCollectionListener != null) return
         try {
             usersCollectionListener = db.collection("users")
-                .limit(100)
+                .limit(500)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         android.util.Log.w("YouSnapViewModel", "Users listener error: ${error.message}")
@@ -2662,12 +3209,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         val isDeletedUser = doc.getBoolean("isDeleted") == true ||
                             doc.getBoolean("deleted") == true ||
                             docStatus.equals("Deleted", ignoreCase = true)
-                        if (isDeletedUser) return@mapNotNull null
+                        if (isDeletedUser) {
+                            userProfileByUidMap.remove(doc.id)
+                            return@mapNotNull null
+                        }
                         val user = extractUserProfileFromDoc(doc)
                         updateUserMonetizationStatusCache(doc, user)
+                        if (user != null) {
+                            registerResolvedUser(doc.id, user, doc.getBoolean("isPrivateAccount"))
+                        }
                         user
                     }
                     if (users.isNotEmpty() || !snapshot.metadata.isFromCache) {
+                        usersByUid.value = userProfileByUidMap.toMap()
                         allUsers.value = users
                     }
                     val myUid = activeUserUid()
@@ -2684,6 +3238,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             extractUserProfileFromDoc(myDoc)?.let { freshProfile ->
                                 val resolvedStatus = resolveMonetizationStatusFromDocs(myDoc, latestMonetizationRequestDocs)
                                 val resolvedProfile = freshProfile.copy(monetizationStatus = resolvedStatus)
+                                registerResolvedUser(myUid, resolvedProfile, myDoc.getBoolean("isPrivateAccount"))
+                                usersByUid.value = userProfileByUidMap.toMap()
                                 _profileState.value = resolvedProfile
                                 myFollowersCount.value = resolvedProfile.followersCount
                                 myFollowingCount.value = resolvedProfile.followingCount
@@ -2692,6 +3248,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
                     }
+                    reconcileContentWithUsers()
                 }
         } catch (t: Throwable) {
             android.util.Log.w("YouSnapViewModel", "Could not attach users listener: ${t.message}")
@@ -2864,6 +3421,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val restrictedDocIds = documents.filter { isDocumentRestricted(it) }.map { it.id }.toSet()
 
         val nowMs = System.currentTimeMillis()
+        val missingStoryUids = mutableSetOf<String>()
         val remoteStories = documents.mapNotNull { doc ->
             if ("stories/${doc.id}" in pendingDeleteKeys) return@mapNotNull null
             if (isDocumentRestricted(doc)) return@mapNotNull null
@@ -2875,16 +3433,42 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val ownerUid = doc.getString("userId")?.takeIf { it.isNotBlank() }
                 ?: doc.getString("creatorUid")?.takeIf { it.isNotBlank() }
                 ?: ""
+            val rawOwnerUsername = story.ownerUsername.ifBlank { doc.getString("username").orEmpty() }
+                .trim().removePrefix("@")
+            val matchedUser = resolveMatchedUser(ownerUid, rawOwnerUsername)
+            if (matchedUser == null && ownerUid.isNotBlank()) {
+                missingStoryUids.add(ownerUid)
+            }
+            val liveOwnerUsername = matchedUser?.username?.takeIf { it.isNotBlank() && it != "user" }
+                ?: rawOwnerUsername.ifBlank { "user" }
+            val liveOwnerName = matchedUser?.name?.takeIf { it.isNotBlank() }
+                ?: doc.getString("ownerName")?.takeIf { it.isNotBlank() }
+                ?: doc.getString("name")?.takeIf { it.isNotBlank() }
+                ?: liveOwnerUsername
+            val liveOwnerAvatar = if (matchedUser != null) {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedUser.profilePic)
+            } else {
+                ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+                    photoURL = doc.getString("photoURL"),
+                    profilePic = doc.getString("creatorAvatar") ?: doc.getString("ownerAvatar"),
+                    avatar = doc.getString("avatar")
+                )
+            }
             if (ownerUid.isNotBlank()) {
                 storyCreatorUidByDocId[doc.id] = ownerUid
-                if (story.ownerUsername.isNotBlank()) {
-                    storyCreatorUidByOwner[story.ownerUsername.trim().lowercase()] = ownerUid
+                if (liveOwnerUsername.isNotBlank()) {
+                    storyCreatorUidByOwner[liveOwnerUsername.trim().lowercase()] = ownerUid
                 }
             }
             val viral = FeedRankingAlgorithm.extractViralMetadata(doc)
             val createdAtMs = FeedRankingAlgorithm.extractCreatedAtMillis(doc, story.timestamp)
             normalizeStoryMedia(
                 story.copy(
+                    userId = ownerUid,
+                    creatorUid = ownerUid,
+                    ownerUsername = liveOwnerUsername,
+                    ownerName = liveOwnerName,
+                    ownerAvatar = liveOwnerAvatar,
                     mediaUrl = fixedUrl,
                     firestoreDocId = doc.id,
                     isViral = viral.isViral,
@@ -2895,21 +3479,28 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 )
             )
         }
+        if (missingStoryUids.isNotEmpty()) {
+            ensureUsersLoadedForUids(missingStoryUids)
+        }
 
         val remoteDocIds = remoteStories.map { it.firestoreDocId }.filter { it.isNotBlank() }.toSet()
-        val remoteOwners = remoteStories.map { it.ownerUsername.lowercase() }.toSet()
+        val remoteOwnerKeys = remoteStories.map { storyOwnerKey(it) }.toSet()
         val protectedPendingStories = allStories.value.filter { local ->
             val docKey = local.firestoreDocId.ifBlank { local.ownerUsername }
             docKey in pendingStoryDocIds &&
                 local.firestoreDocId !in restrictedDocIds &&
                 local.firestoreDocId !in remoteDocIds &&
-                local.ownerUsername.lowercase() !in remoteOwners &&
+                storyOwnerKey(local) !in remoteOwnerKeys &&
                 (local.mediaUrl.isBlank() || !isUrlOrKeyDeleted(local.mediaUrl, deletedUrls))
         }.map { normalizeStoryMedia(it) }
 
+        val dedupedStories = (remoteStories + protectedPendingStories)
+            .groupBy { storyOwnerKey(it) }
+            .values
+            .mapNotNull { group -> group.maxByOrNull { maxOf(it.createdAtMillis, it.timestamp) } }
+
         val mergedStories = FeedRankingAlgorithm.rankStories(
-            stories = (remoteStories + protectedPendingStories)
-                .distinctBy { if (it.mediaUrl.isNotBlank()) it.mediaUrl else "${it.ownerUsername}_${it.storyId}" },
+            stories = dedupedStories,
             nowMs = nowMs
         )
 
@@ -2919,9 +3510,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
         val activeViewerStory = currentStoryState.value
         if (activeViewerStory != null) {
-            val updatedMatch = mergedStories.firstOrNull {
-                it.ownerUsername.equals(activeViewerStory.ownerUsername, ignoreCase = true) ||
-                    (activeViewerStory.firestoreDocId.isNotBlank() && it.firestoreDocId == activeViewerStory.firestoreDocId)
+            val activeUid = activeViewerStory.userId.ifBlank { activeViewerStory.creatorUid }.trim()
+            val updatedMatch = mergedStories.firstOrNull { candidate ->
+                (activeViewerStory.firestoreDocId.isNotBlank() && candidate.firestoreDocId == activeViewerStory.firestoreDocId) ||
+                    (activeUid.isNotBlank() && (candidate.userId == activeUid || candidate.creatorUid == activeUid)) ||
+                    (activeUid.isBlank() && candidate.ownerUsername.equals(activeViewerStory.ownerUsername, ignoreCase = true))
             }
             currentStoryState.value = updatedMatch
         }
@@ -2942,7 +3535,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val restrictedDocIds = documents.filter { isDocumentRestricted(it) }.map { it.id }.toSet()
         val myUid = activeUserUid().orEmpty()
         val myUsername = _profileState.value.username.trim()
-        val usersList = allUsers.value
         val existingLikedSnapshot = homePostLikedState.value
         val existingLikesCountSnapshot = homePostLikesCount.value
         val existingSharesCountSnapshot = homePostSharesCount.value
@@ -2953,6 +3545,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val remoteLikedByKey = mutableMapOf<String, Boolean>()
         val remoteLikesCountByKey = mutableMapOf<String, Int>()
         val remoteSharesCountByKey = mutableMapOf<String, Int>()
+        val missingPhotoUids = mutableSetOf<String>()
 
         val remotePhotos = documents.mapNotNull { doc ->
             if ("posts/${doc.id}" in pendingDeleteKeys) return@mapNotNull null
@@ -2964,16 +3557,25 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
             val ts = doc.getLong("timestamp") ?: doc.getString("id")?.toLongOrNull() ?: 0L
             val id = doc.getString("id") ?: ts.takeIf { it > 0L }?.toString() ?: doc.id
-            val uname = doc.getString("username")?.takeIf { it.isNotBlank() && it != "user" } ?: "user"
-            val matchedUser = usersList.firstOrNull { it.username.equals(uname, ignoreCase = true) }
-            val display = doc.getString("name")?.takeIf { it.isNotBlank() }
-                ?: matchedUser?.name?.takeIf { it.isNotBlank() }
+            val creatorUid = doc.getString("creatorUid") ?: doc.getString("userId") ?: ""
+            val rawUname = doc.getString("username")?.takeIf { it.isNotBlank() && it != "user" } ?: "user"
+            val matchedUser = resolveMatchedUser(creatorUid, rawUname)
+            if (matchedUser == null && creatorUid.isNotBlank()) {
+                missingPhotoUids.add(creatorUid)
+            }
+            val uname = matchedUser?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawUname
+            val display = matchedUser?.name?.takeIf { it.isNotBlank() }
+                ?: doc.getString("name")?.takeIf { it.isNotBlank() }
                 ?: uname
-            val avatar = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
-                photoURL = matchedUser?.profilePic,
-                profilePic = doc.getString("creatorAvatar"),
-                avatar = doc.getString("photoURL")
-            )
+            val avatar = if (matchedUser != null) {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedUser.profilePic)
+            } else {
+                ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+                    photoURL = doc.getString("photoURL"),
+                    profilePic = doc.getString("creatorAvatar"),
+                    avatar = doc.getString("avatar")
+                )
+            }
             val remoteLikesCount = (doc.getLong("likesCount") ?: 0L).toInt().coerceAtLeast(0)
             val remoteCommentsCount = (doc.getLong("commentsCount") ?: 0L).toInt().coerceAtLeast(0)
             val remoteSharesCount = (doc.getLong("sharesCount") ?: 0L).toInt().coerceAtLeast(0)
@@ -3049,7 +3651,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 creatorName = display,
                 creatorUsername = uname,
                 creatorAvatar = avatar,
-                creatorUid = doc.getString("creatorUid") ?: doc.getString("userId") ?: "",
+                creatorUid = creatorUid,
                 initialLikes = resolvedLikesCount,
                 initialComments = resolvedCommentsCount,
                 sharesCount = resolvedSharesCount,
@@ -3063,6 +3665,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 viralExpiresAt = viral.viralExpiresAt,
                 createdAtMillis = createdAtMs
             )
+        }
+        if (missingPhotoUids.isNotEmpty()) {
+            ensureUsersLoadedForUids(missingPhotoUids)
         }
 
         val remoteDocIds = remotePhotos.mapNotNull { it.firestoreDocId }.toSet()
@@ -3135,8 +3740,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val mutationWindowMs = 15_000L
         val existingById = _reelsState.value.associateBy { it.id }
         val existingByUrl = _reelsState.value.filter { it.mediaUrl.isNotBlank() }.associateBy { it.mediaUrl }
+        val missingReelUids = mutableSetOf<String>()
 
-        return documents.mapNotNull { doc ->
+        val mappedList = documents.mapNotNull { doc ->
             if ("$sourceCollection/${doc.id}" in pendingDeleteKeys) return@mapNotNull null
             if (isDocumentRestricted(doc)) return@mapNotNull null
             val rawUrl = doc.getString("mediaUrl") ?: doc.getString("videoUrl") ?: ""
@@ -3149,22 +3755,31 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 ?: doc.getString("id")?.toLongOrNull()?.toInt()
                 ?: ts.takeIf { it > 0L }?.toInt()
                 ?: doc.id.hashCode()
-            val uname = doc.getString("username")?.takeIf { it.isNotBlank() && it != "user" } ?: "user"
-            val matchedUser = usersList.firstOrNull { it.username.equals(uname, ignoreCase = true) }
-            val display = doc.getString("name")?.takeIf { it.isNotBlank() }
-                ?: matchedUser?.name?.takeIf { it.isNotBlank() }
+            val creatorUid = doc.getString("creatorUid") ?: doc.getString("userId") ?: existingUidByUrl[fixedUrl] ?: ""
+            val rawUname = doc.getString("username")?.takeIf { it.isNotBlank() && it != "user" } ?: "user"
+            val matchedUser = resolveMatchedUser(creatorUid, rawUname)
+            if (matchedUser == null && creatorUid.isNotBlank()) {
+                missingReelUids.add(creatorUid)
+            }
+            val uname = matchedUser?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawUname
+            val display = matchedUser?.name?.takeIf { it.isNotBlank() }
+                ?: doc.getString("name")?.takeIf { it.isNotBlank() }
                 ?: uname
-            val avatar = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
-                photoURL = matchedUser?.profilePic,
-                profilePic = doc.getString("creatorAvatar"),
-                avatar = doc.getString("photoURL")
-            )
+            val avatar = if (matchedUser != null) {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedUser.profilePic)
+            } else {
+                ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+                    photoURL = doc.getString("photoURL"),
+                    profilePic = doc.getString("creatorAvatar"),
+                    avatar = doc.getString("avatar")
+                )
+            }
             val audioTitle = doc.getString("audioTitle")?.takeIf { it.isNotBlank() } ?: "Original Audio"
             val likedByList = (doc.get("likedBy") as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
             val remoteIsLiked = (myUid.isNotBlank() && likedByList.contains(myUid)) ||
                 (myUsername.isNotBlank() && likedByList.any { it.equals(myUsername, ignoreCase = true) })
-            val isFollowingCreator = followingMap.entries
-                .firstOrNull { it.key.equals(uname, ignoreCase = true) }?.value ?: false
+            val isFollowingCreator = isFollowingUser(uname, creatorUid) ||
+                (followingMap.entries.firstOrNull { it.key.equals(uname, ignoreCase = true) }?.value == true)
 
             val existingReel = existingById[reelId] ?: existingByUrl[fixedUrl]
             val hasInFlightLike = nowMs - (inFlightReelLikeMutations[reelId] ?: 0L) < mutationWindowMs
@@ -3212,7 +3827,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 creatorName = display,
                 creatorUsername = uname,
                 creatorProfilePic = avatar,
-                creatorUid = doc.getString("creatorUid") ?: doc.getString("userId") ?: existingUidByUrl[fixedUrl] ?: "",
+                creatorUid = creatorUid,
                 mediaUrl = fixedUrl,
                 thumbnailUrl = doc.getString("thumbnailUrl").orEmpty().ifBlank { existingThumbByUrl[fixedUrl] ?: "" },
                 caption = doc.getString("caption") ?: doc.getString("title") ?: "",
@@ -3233,6 +3848,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 createdAtMillis = createdAtMs
             )
         }
+        if (missingReelUids.isNotEmpty()) {
+            ensureUsersLoadedForUids(missingReelUids)
+        }
+        return mappedList
     }
 
     private fun applyReelsSnapshot(
@@ -3505,6 +4124,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        val missingCommentUids = mutableSetOf<String>()
         for (doc in documents) {
             val rawPostId = doc.getString("postId")?.trim().orEmpty()
             val cleanPostId = doc.getString("cleanPostId")?.trim()?.takeIf { it.isNotBlank() }
@@ -3512,7 +4132,21 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val firestoreDocId = doc.getString("firestoreDocId")?.trim().orEmpty()
             if (rawPostId.isBlank() && cleanPostId.isBlank() && firestoreDocId.isBlank()) continue
 
-            val username = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user"
+            val rawUsername = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user"
+            val userUid = doc.getString("userUid")?.trim().orEmpty()
+            val matchedUser = resolveMatchedUser(userUid, rawUsername)
+            if (matchedUser == null && userUid.isNotBlank()) {
+                missingCommentUids.add(userUid)
+            }
+            val username = matchedUser?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawUsername
+            val displayName = matchedUser?.name?.takeIf { it.isNotBlank() }
+                ?: doc.getString("userName")?.takeIf { it.isNotBlank() }
+                ?: username
+            val userAvatar = if (matchedUser != null) {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedUser.profilePic)
+            } else {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("userAvatar"))
+            }
             val text = doc.getString("text")?.trim().orEmpty()
             if (text.isBlank()) continue
             val ts = doc.getLong("timestamp") ?: System.currentTimeMillis()
@@ -3521,6 +4155,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 id = intId,
                 postId = rawPostId.ifBlank { "photo_$cleanPostId" },
                 username = username,
+                userUid = userUid,
+                displayName = displayName,
+                userAvatar = userAvatar,
                 text = text,
                 timestamp = ts
             )
@@ -3535,6 +4172,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             if (firestoreDocId.isNotBlank()) {
                 addForKey(firestoreDocId, entity)
             }
+        }
+        if (missingCommentUids.isNotEmpty()) {
+            ensureUsersLoadedForUids(missingCommentUids)
         }
 
         // Preserve any very recent optimistic local comments not yet returned by server snapshot
@@ -3575,6 +4215,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
         val grouped = mutableMapOf<Int, MutableList<CommentEntity>>()
         val seenSignatures = mutableSetOf<String>()
+        val missingCommentUids = mutableSetOf<String>()
 
         for (doc in documents) {
             val rawReelId = doc.getString("reelId")?.trim()
@@ -3584,7 +4225,21 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val resolvedReelId = rawReelId.toIntOrNull()
                 ?: reelFirestoreDocIdById.entries.firstOrNull { it.value == reelDocId }?.key
                 ?: continue
-            val username = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user"
+            val rawUsername = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user"
+            val userUid = doc.getString("userUid")?.trim().orEmpty()
+            val matchedUser = resolveMatchedUser(userUid, rawUsername)
+            if (matchedUser == null && userUid.isNotBlank()) {
+                missingCommentUids.add(userUid)
+            }
+            val username = matchedUser?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawUsername
+            val displayName = matchedUser?.name?.takeIf { it.isNotBlank() }
+                ?: doc.getString("userName")?.takeIf { it.isNotBlank() }
+                ?: username
+            val userAvatar = if (matchedUser != null) {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedUser.profilePic)
+            } else {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("userAvatar"))
+            }
             val text = doc.getString("text")?.trim().orEmpty()
             if (text.isBlank()) continue
             val ts = doc.getLong("timestamp") ?: System.currentTimeMillis()
@@ -3596,11 +4251,17 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         id = intId,
                         reelId = resolvedReelId,
                         username = username,
+                        userUid = userUid,
+                        displayName = displayName,
+                        userAvatar = userAvatar,
                         text = text,
                         timestamp = ts
                     )
                 )
             }
+        }
+        if (missingCommentUids.isNotEmpty()) {
+            ensureUsersLoadedForUids(missingCommentUids)
         }
 
         val recentCutoff = System.currentTimeMillis() - 15_000L
@@ -3658,20 +4319,37 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     snap.documents.forEach { collectedDocs[it.id] = it }
                 }
                 if (collectedDocs.isNotEmpty()) {
+                    val missingUids = mutableSetOf<String>()
                     val mergedList = collectedDocs.values.mapNotNull { doc ->
                         val text = doc.getString("text")?.trim().orEmpty()
                         if (text.isBlank()) return@mapNotNull null
-                        val uname = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user"
+                        val rawUname = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user"
+                        val userUid = doc.getString("userUid")?.trim().orEmpty()
+                        val matched = resolveMatchedUser(userUid, rawUname)
+                        if (matched == null && userUid.isNotBlank()) missingUids.add(userUid)
+                        val uname = matched?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawUname
+                        val displayName = matched?.name?.takeIf { it.isNotBlank() }
+                            ?: doc.getString("userName")?.takeIf { it.isNotBlank() }
+                            ?: uname
+                        val userAvatar = if (matched != null) {
+                            ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+                        } else {
+                            ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("userAvatar"))
+                        }
                         val ts = doc.getLong("timestamp") ?: System.currentTimeMillis()
                         CommentEntity(
                             id = doc.getLong("id")?.toInt() ?: doc.id.hashCode(),
                             postId = photoKey,
                             username = uname,
+                            userUid = userUid,
+                            displayName = displayName,
+                            userAvatar = userAvatar,
                             text = text,
                             timestamp = ts
                         )
                     }.distinctBy { "${it.username}|${it.text}|${it.timestamp}" }
                         .sortedBy { it.timestamp }
+                    if (missingUids.isNotEmpty()) ensureUsersLoadedForUids(missingUids)
 
                     withContext(Dispatchers.Main) {
                         val currentMap = homePostComments.value.toMutableMap()
@@ -3695,17 +4373,35 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         activeCommentsReelId = id
         activeReelComments.value = reelCommentsByReelId.value[id].orEmpty()
         db.collection("reels_comments").whereEqualTo("reelId", id.toString()).get().addOnSuccessListener { snapshot ->
+            val missingUids = mutableSetOf<String>()
             val list = snapshot.documents.mapNotNull { doc ->
                 val text = doc.getString("text")?.trim().orEmpty()
                 if (text.isBlank()) return@mapNotNull null
+                val rawUname = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user"
+                val userUid = doc.getString("userUid")?.trim().orEmpty()
+                val matched = resolveMatchedUser(userUid, rawUname)
+                if (matched == null && userUid.isNotBlank()) missingUids.add(userUid)
+                val uname = matched?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawUname
+                val displayName = matched?.name?.takeIf { it.isNotBlank() }
+                    ?: doc.getString("userName")?.takeIf { it.isNotBlank() }
+                    ?: uname
+                val userAvatar = if (matched != null) {
+                    ProfilePhotoUtils.normalizeRemotePhotoUrl(matched.profilePic)
+                } else {
+                    ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("userAvatar"))
+                }
                 CommentEntity(
                     id = doc.getLong("id")?.toInt() ?: doc.id.hashCode(),
                     reelId = id,
-                    username = doc.getString("username")?.takeIf { it.isNotBlank() } ?: "user",
+                    username = uname,
+                    userUid = userUid,
+                    displayName = displayName,
+                    userAvatar = userAvatar,
                     text = text,
                     timestamp = doc.getLong("timestamp") ?: System.currentTimeMillis()
                 )
             }
+            if (missingUids.isNotEmpty()) ensureUsersLoadedForUids(missingUids)
             val merged = (reelCommentsByReelId.value[id].orEmpty() + list)
                 .distinctBy { "${it.username}|${it.text}|${it.timestamp}" }
                 .sortedBy { it.timestamp }
@@ -4315,6 +5011,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         if (cleanText.isEmpty()) return
         val user = profileState.value
         val myUid = activeUserUid().orEmpty().ifBlank { user.username.ifBlank { "user" } }
+        val myAvatar = resolveCurrentUserRemotePhotoUrl()
+        val myDisplayName = user.name.ifBlank { user.username.ifBlank { "User" } }
         val cleanId = postId.removePrefix("photo_")
         val photoKey = "photo_$cleanId"
         val targetPhoto = personalPhotosState.value.find {
@@ -4328,6 +5026,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             id = nowMs.toInt(),
             postId = photoKey,
             username = user.username.ifBlank { "user" },
+            userUid = myUid,
+            displayName = myDisplayName,
+            userAvatar = myAvatar,
             text = cleanText,
             timestamp = nowMs
         )
@@ -4360,7 +5061,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             "cleanPostId" to cleanId,
             "firestoreDocId" to (resolvedDocId ?: ""),
             "username" to user.username.ifBlank { "user" },
-            "userName" to user.name.ifBlank { user.username.ifBlank { "User" } },
+            "userName" to myDisplayName,
+            "userAvatar" to myAvatar,
             "userUid" to myUid,
             "text" to cleanText,
             "timestamp" to nowMs,
@@ -4432,8 +5134,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val creatorUid = verifiedAuthUid
         val timestamp = System.currentTimeMillis()
         val remoteAvatar = resolveCurrentUserRemotePhotoUrl()
-        val validStoryIdRegex = Regex("^[a-zA-Z0-9_\\-.@ ]{1,128}$")
-        var storyDocId = if (validStoryIdRegex.matches(ownerUsername)) ownerUsername else "story_${creatorUid}"
+        val storyDocId = storyDocIdForUid(creatorUid, timestamp)
 
         fun buildTextStoryPayload(docId: String): Map<String, Any> = mapOf(
             "storyId" to timestamp.toString(),
@@ -4442,6 +5143,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             "creatorUid" to creatorUid,
             "username" to ownerUsername,
             "ownerUsername" to ownerUsername,
+            "ownerName" to displayName,
+            "ownerAvatar" to remoteAvatar,
             "name" to displayName,
             "creatorAvatar" to remoteAvatar,
             "photoURL" to remoteAvatar,
@@ -4469,19 +5172,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             try {
-                var outcome = syncDocumentToFirestoreDetailed(
+                val outcome = syncDocumentToFirestoreDetailed(
                     collection = "stories",
                     docId = storyDocId,
                     data = buildTextStoryPayload(storyDocId)
                 )
-                if (!outcome.synced && outcome.isPermanentError && storyDocId != "story_${creatorUid}") {
-                    storyDocId = "story_${creatorUid}"
-                    outcome = syncDocumentToFirestoreDetailed(
-                        collection = "stories",
-                        docId = storyDocId,
-                        data = buildTextStoryPayload(storyDocId)
-                    )
-                }
 
                 if (!outcome.synced) {
                     uploadErrorMessage.value = outcome.errorDetail
@@ -4491,9 +5186,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     return@launch
                 }
 
+                storyCreatorUidByDocId[storyDocId] = creatorUid
+                storyCreatorUidByOwner[ownerUsername.trim().lowercase()] = creatorUid
                 val newStory = StoryModel(
                     storyId = timestamp.toString(),
+                    userId = creatorUid,
+                    creatorUid = creatorUid,
                     ownerUsername = ownerUsername,
+                    ownerName = displayName,
+                    ownerAvatar = remoteAvatar,
                     mediaUrl = "",
                     mediaType = "text",
                     caption = text,
@@ -4502,8 +5203,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     timestamp = timestamp,
                     firestoreDocId = storyDocId
                 )
-                allStories.value = listOf(newStory) + allStories.value.filter { !it.ownerUsername.equals(ownerUsername, ignoreCase = true) }
+                allStories.value = listOf(newStory) + allStories.value.filterNot { existing ->
+                    val existingUid = existing.userId.ifBlank { existing.creatorUid }.trim()
+                    (existingUid.isNotBlank() && existingUid == creatorUid) ||
+                        (existing.firestoreDocId.isNotBlank() && existing.firestoreDocId == storyDocId) ||
+                        (existingUid.isBlank() && existing.ownerUsername.equals(ownerUsername, ignoreCase = true))
+                }
                 saveStoriesToPrefs()
+                cleanupPreviousStoriesForUser(creatorUid, storyDocId)
                 recalculateCreatorStats()
 
                 b2UploadProgress.value = 1.0f
@@ -4808,97 +5515,290 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleFollowUser(targetUsername: String, targetUid: String = "") {
-        val cleanTarget = targetUsername.trim()
-        if (cleanTarget.isBlank()) return
+        val cleanTarget = targetUsername.trim().removePrefix("@").trim()
+        val initialUid = targetUid.trim().ifBlank { resolveUidForUsername(cleanTarget).orEmpty() }
+        if (cleanTarget.isBlank() && initialUid.isBlank()) return
+
+        val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty().trim()
+        if (myUid.isBlank()) {
+            Toast.makeText(app, "Please sign in to follow users.", Toast.LENGTH_SHORT).show()
+            return
+        }
         val myProfile = _profileState.value
         val myUsername = myProfile.username.ifBlank { "user" }
-        val myUid = activeUserUid().orEmpty().ifBlank { myUsername }
-        if (cleanTarget.equals(myUsername, ignoreCase = true) || (targetUid.isNotBlank() && targetUid == myUid)) {
+        if ((initialUid.isNotBlank() && initialUid == myUid) ||
+            (initialUid.isBlank() && cleanTarget.equals(myUsername, ignoreCase = true))
+        ) {
             return
         }
 
-        val currentFollowing = otherUserIsFollowing.value.entries
-            .firstOrNull { it.key.equals(cleanTarget, ignoreCase = true) }?.value ?: false
+        val currentFollowing = isFollowingUser(cleanTarget, initialUid)
         val newFollowing = !currentFollowing
 
-        val updatedMap = otherUserIsFollowing.value.toMutableMap()
-        updatedMap[cleanTarget] = newFollowing
+        val prevFollowingMap = otherUserIsFollowing.value
+        val prevFollowedUids = followedTargetUids.value
+        val prevReels = _reelsState.value
+        val prevNotifs = notifications.value
+        val prevMyFollowingCount = myFollowingCount.value
+        val prevMyProfile = _profileState.value
+        val prevAllUsers = allUsers.value
+        val prevProfileByUid = userProfileByUidMap.toMap()
+
+        val updatedMap = prevFollowingMap.toMutableMap()
+        if (cleanTarget.isNotBlank()) updatedMap[cleanTarget] = newFollowing
+        if (initialUid.isNotBlank()) updatedMap[initialUid] = newFollowing
         otherUserIsFollowing.value = updatedMap
 
-        _reelsState.value = _reelsState.value.map { reel ->
-            if (reel.creatorUsername.equals(cleanTarget, ignoreCase = true)) {
-                reel.copy(isFollowingCreator = newFollowing)
-            } else reel
+        if (initialUid.isNotBlank()) {
+            followedTargetUids.value = if (newFollowing) {
+                prevFollowedUids + initialUid
+            } else {
+                prevFollowedUids - initialUid
+            }
+        }
+
+        _reelsState.value = prevReels.map { reel ->
+            val matchesTarget = (initialUid.isNotBlank() && reel.creatorUid == initialUid) ||
+                (cleanTarget.isNotBlank() && reel.creatorUsername.equals(cleanTarget, ignoreCase = true))
+            if (matchesTarget) reel.copy(isFollowingCreator = newFollowing) else reel
         }
         saveReelsToPrefs()
 
-        notifications.value = notifications.value.map { notif ->
-            if (notif.type.equals("follow", ignoreCase = true) && notif.username.equals(cleanTarget, ignoreCase = true)) {
+        notifications.value = prevNotifs.map { notif ->
+            val matchesTarget = (initialUid.isNotBlank() && notif.senderUid == initialUid) ||
+                (cleanTarget.isNotBlank() && notif.username.equals(cleanTarget, ignoreCase = true))
+            if (notif.type.equals("follow", ignoreCase = true) && matchesTarget) {
                 notif.copy(isFollowingBack = newFollowing)
             } else notif
         }
 
-        val nextFollowingCount = (myFollowingCount.value + if (newFollowing) 1 else -1).coerceAtLeast(0)
+        val nextFollowingCount = (prevMyFollowingCount + if (newFollowing) 1 else -1).coerceAtLeast(0)
         myFollowingCount.value = nextFollowingCount
-        val updatedMyProfile = myProfile.copy(followingCount = nextFollowingCount)
+        val updatedMyProfile = prevMyProfile.copy(followingCount = nextFollowingCount)
         _profileState.value = updatedMyProfile
         saveProfileToPrefs(updatedMyProfile, myUid)
-        allUsers.value = allUsers.value.map { user ->
-            if (user.username.equals(cleanTarget, ignoreCase = true)) {
+
+        allUsers.value = prevAllUsers.map { user ->
+            val uUid = resolveUserUid(user.username)
+            val matchesTarget = (initialUid.isNotBlank() && uUid == initialUid) ||
+                (cleanTarget.isNotBlank() && user.username.equals(cleanTarget, ignoreCase = true))
+            if (matchesTarget) {
                 user.copy(followersCount = (user.followersCount + if (newFollowing) 1 else -1).coerceAtLeast(0))
             } else user
         }
-
-        val safeMyKey = myUid.lowercase().replace(Regex("[^a-z0-9_-]"), "_")
-        val safeTargetKey = cleanTarget.lowercase().replace(Regex("[^a-z0-9_-]"), "_")
-        val followDocId = "follow_${safeMyKey}_${safeTargetKey}"
-
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                var resolvedTargetUid = targetUid
-                if (resolvedTargetUid.isBlank()) {
-                    val userSnap = withTimeoutOrNull(4000L) {
-                        awaitTask(db.collection("users").whereEqualTo("username", cleanTarget).limit(1).get())
-                    }
-                    resolvedTargetUid = userSnap?.documents?.firstOrNull()?.id.orEmpty()
-                }
-
-                if (newFollowing) {
-                    val followDoc = mapOf(
-                        "id" to followDocId,
-                        "followerUid" to myUid,
-                        "followerUsername" to myUsername,
-                        "targetUid" to resolvedTargetUid,
-                        "targetUsername" to cleanTarget,
-                        "timestamp" to System.currentTimeMillis(),
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                    awaitTask(db.collection("follows").document(followDocId).set(followDoc))
-                } else {
-                    awaitTask(db.collection("follows").document(followDocId).delete())
-                }
-
-                if (myUid.isNotBlank()) {
-                    db.collection("users").document(myUid)
-                        .set(mapOf("followingCount" to nextFollowingCount), SetOptions.merge())
-                }
-                if (resolvedTargetUid.isNotBlank()) {
-                    db.collection("users").document(resolvedTargetUid)
-                        .update("followersCount", FieldValue.increment(if (newFollowing) 1L else -1L))
-                }
-            } catch (e: Exception) {
-                android.util.Log.w("YouSnapViewModel", "Follow sync notice: ${e.message}")
+        if (initialUid.isNotBlank()) {
+            userProfileByUidMap[initialUid]?.let { existingTarget ->
+                val updatedTarget = existingTarget.copy(
+                    followersCount = (existingTarget.followersCount + if (newFollowing) 1 else -1).coerceAtLeast(0)
+                )
+                userProfileByUidMap[initialUid] = updatedTarget
+                usersByUid.value = userProfileByUidMap.toMap()
             }
         }
 
-        if (newFollowing) {
-            createAndPushFirestoreNotification(
-                type = "follow",
-                recipientUsername = cleanTarget,
-                recipientUid = targetUid,
-                detail = "started following you.",
-                fixedDocId = "notif_follow_${safeMyKey}_${safeTargetKey}"
-            )
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                try { db.enableNetwork() } catch (_: Exception) {}
+                var resolvedTargetUid = initialUid
+                var resolvedTargetUsername = cleanTarget
+
+                if (resolvedTargetUid.isBlank() && cleanTarget.isNotBlank()) {
+                    val mapDoc = try {
+                        withTimeoutOrNull(4000L) {
+                            awaitTask(db.collection("usernames").document(cleanTarget.lowercase()).get())
+                        }
+                    } catch (_: Exception) { null }
+                    resolvedTargetUid = mapDoc?.getString("uid")?.trim().orEmpty()
+                }
+                if (resolvedTargetUid.isBlank() && cleanTarget.isNotBlank()) {
+                    val queries = listOf(
+                        db.collection("users").whereEqualTo("usernameLower", cleanTarget.lowercase()).limit(1),
+                        db.collection("users").whereEqualTo("username", cleanTarget).limit(1),
+                        db.collection("users").whereEqualTo("username", cleanTarget.lowercase()).limit(1)
+                    )
+                    for (q in queries) {
+                        val snap = try {
+                            withTimeoutOrNull(4000L) { awaitTask(q.get(Source.SERVER)) }
+                                ?: withTimeoutOrNull(4000L) { awaitTask(q.get()) }
+                        } catch (_: Exception) { null }
+                        val doc = snap?.documents?.firstOrNull()
+                        if (doc != null) {
+                            resolvedTargetUid = doc.id
+                            doc.getString("username")?.takeIf { it.isNotBlank() }?.let { resolvedTargetUsername = it }
+                            break
+                        }
+                    }
+                }
+                if (resolvedTargetUid.isBlank() && cleanTarget.isNotBlank()) {
+                    val allSnap = try {
+                        withTimeoutOrNull(5000L) { awaitTask(db.collection("users").limit(500).get()) }
+                    } catch (_: Exception) { null }
+                    val doc = allSnap?.documents?.firstOrNull {
+                        it.getString("username")?.trim()?.removePrefix("@").equals(cleanTarget, ignoreCase = true)
+                    }
+                    if (doc != null) {
+                        resolvedTargetUid = doc.id
+                        doc.getString("username")?.takeIf { it.isNotBlank() }?.let { resolvedTargetUsername = it }
+                    }
+                }
+
+                if (resolvedTargetUid == myUid) {
+                    withContext(Dispatchers.Main) {
+                        otherUserIsFollowing.value = prevFollowingMap
+                        followedTargetUids.value = prevFollowedUids
+                        _reelsState.value = prevReels
+                        notifications.value = prevNotifs
+                        myFollowingCount.value = prevMyFollowingCount
+                        _profileState.value = prevMyProfile
+                        saveProfileToPrefs(prevMyProfile, myUid)
+                        allUsers.value = prevAllUsers
+                        userProfileByUidMap.clear()
+                        userProfileByUidMap.putAll(prevProfileByUid)
+                        usersByUid.value = prevProfileByUid
+                    }
+                    return@launch
+                }
+
+                val existingFollowsSnap = withTimeoutOrNull(6000L) {
+                    awaitTask(db.collection("follows").whereEqualTo("followerUid", myUid).get(Source.SERVER))
+                } ?: awaitTask(db.collection("follows").whereEqualTo("followerUid", myUid).get())
+
+                val matchingDocs = existingFollowsSnap.documents.filter { doc ->
+                    val docTargetUid = doc.getString("targetUid")?.trim().orEmpty()
+                    val docTargetUsername = doc.getString("targetUsername")?.trim()?.removePrefix("@").orEmpty()
+                    (resolvedTargetUid.isNotBlank() && docTargetUid == resolvedTargetUid) ||
+                        (resolvedTargetUsername.isNotBlank() && docTargetUsername.equals(resolvedTargetUsername, ignoreCase = true)) ||
+                        (cleanTarget.isNotBlank() && docTargetUsername.equals(cleanTarget, ignoreCase = true))
+                }
+
+                val safeMyKey = myUid.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "user" }.take(50)
+                val targetKeySource = resolvedTargetUid.ifBlank { resolvedTargetUsername.ifBlank { cleanTarget } }
+                val safeTargetKey = targetKeySource.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "target" }.take(50)
+                val followDocId = "follow_${safeMyKey}_${safeTargetKey}"
+
+                var followersDelta = 0L
+                if (newFollowing) {
+                    if (matchingDocs.isEmpty()) {
+                        val directRef = db.collection("follows").document(followDocId)
+                        val directExisting = try {
+                            withTimeoutOrNull(4000L) { awaitTask(directRef.get(Source.SERVER)) }
+                        } catch (_: Exception) { null }
+                        if (directExisting == null || !directExisting.exists()) {
+                            val followDoc = mapOf(
+                                "id" to followDocId,
+                                "followerUid" to myUid,
+                                "followerUsername" to myUsername,
+                                "targetUid" to resolvedTargetUid,
+                                "targetUsername" to resolvedTargetUsername.ifBlank { cleanTarget },
+                                "timestamp" to System.currentTimeMillis(),
+                                "createdAt" to FieldValue.serverTimestamp()
+                            )
+                            awaitTask(directRef.set(followDoc))
+                            followersDelta = 1L
+                        }
+                    }
+                } else {
+                    val refsToDelete = linkedMapOf<String, DocumentReference>()
+                    matchingDocs.forEach { refsToDelete[it.reference.path] = it.reference }
+                    val candidateDocIds = listOf(
+                        followDocId,
+                        "follow_${myUid.lowercase().replace(Regex("[^a-z0-9_-]"), "_")}_${cleanTarget.lowercase().replace(Regex("[^a-z0-9_-]"), "_")}"
+                    ).distinct()
+                    for (cid in candidateDocIds) {
+                        val ref = db.collection("follows").document(cid)
+                        if (!refsToDelete.containsKey(ref.path)) {
+                            val snap = try {
+                                withTimeoutOrNull(3000L) { awaitTask(ref.get()) }
+                            } catch (_: Exception) { null }
+                            if (snap != null && snap.exists() && snap.getString("followerUid") == myUid) {
+                                refsToDelete[ref.path] = ref
+                            }
+                        }
+                    }
+                    var deletedCount = 0
+                    for (ref in refsToDelete.values) {
+                        awaitTask(ref.delete())
+                        deletedCount++
+                    }
+                    if (deletedCount > 0) {
+                        followersDelta = -1L
+                    }
+                }
+
+                if (followersDelta != 0L && resolvedTargetUid.isNotBlank()) {
+                    val targetUserRef = db.collection("users").document(resolvedTargetUid)
+                    try {
+                        awaitTask(
+                            db.runTransaction { tx ->
+                                val snap = tx.get(targetUserRef)
+                                if (!snap.exists()) return@runTransaction null
+                                val currentCount = (snap.getLong("followersCount") ?: 0L).coerceAtLeast(0L)
+                                val nextCount = (currentCount + followersDelta).coerceAtLeast(0L)
+                                if (nextCount != currentCount || snap.get("followersCount") == null) {
+                                    tx.update(targetUserRef, "followersCount", nextCount)
+                                }
+                                nextCount
+                            }
+                        )
+                    } catch (countErr: Exception) {
+                        android.util.Log.w("YouSnapViewModel", "followersCount transaction notice: ${countErr.message}")
+                    }
+                }
+
+                val refreshedFollows = try {
+                    withTimeoutOrNull(4000L) {
+                        awaitTask(db.collection("follows").whereEqualTo("followerUid", myUid).get(Source.SERVER))
+                    }
+                } catch (_: Exception) { null }
+                val actualFollowingCount = refreshedFollows?.documents
+                    ?.mapNotNull { d ->
+                        val tUid = d.getString("targetUid")?.trim().orEmpty()
+                        val tName = d.getString("targetUsername")?.trim()?.removePrefix("@")?.lowercase().orEmpty()
+                        tUid.ifBlank { tName }.takeIf { it.isNotBlank() }
+                    }
+                    ?.distinct()
+                    ?.size ?: nextFollowingCount
+
+                try {
+                    awaitTask(
+                        db.collection("users").document(myUid)
+                            .set(mapOf("followingCount" to actualFollowingCount), SetOptions.merge())
+                    )
+                } catch (_: Exception) {}
+
+                withContext(Dispatchers.Main) {
+                    myFollowingCount.value = actualFollowingCount
+                    val syncedProfile = _profileState.value.copy(followingCount = actualFollowingCount)
+                    _profileState.value = syncedProfile
+                    saveProfileToPrefs(syncedProfile, myUid)
+                }
+
+                if (newFollowing && followersDelta > 0L) {
+                    createAndPushFirestoreNotification(
+                        type = "follow",
+                        recipientUsername = resolvedTargetUsername.ifBlank { cleanTarget },
+                        recipientUid = resolvedTargetUid,
+                        detail = "started following you.",
+                        fixedDocId = "notif_follow_${safeMyKey}_${safeTargetKey}"
+                    )
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("YouSnapViewModel", "Follow sync failed: ${e.message}", e)
+                withContext(Dispatchers.Main) {
+                    otherUserIsFollowing.value = prevFollowingMap
+                    followedTargetUids.value = prevFollowedUids
+                    _reelsState.value = prevReels
+                    notifications.value = prevNotifs
+                    myFollowingCount.value = prevMyFollowingCount
+                    _profileState.value = prevMyProfile
+                    saveProfileToPrefs(prevMyProfile, myUid)
+                    allUsers.value = prevAllUsers
+                    userProfileByUidMap.clear()
+                    userProfileByUidMap.putAll(prevProfileByUid)
+                    usersByUid.value = prevProfileByUid
+                    Toast.makeText(app, "Could not update follow status. Please try again.", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -4944,6 +5844,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val text = currentCommentText.value.trim()
         if (text.isEmpty()) return
         val user = profileState.value
+        val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty()
+        val myAvatar = resolveCurrentUserRemotePhotoUrl()
+        val myDisplayName = user.name.ifBlank { user.username.ifBlank { "User" } }
         val reelId = activeCommentsReelId ?: selectedReelForPreview.value?.id ?: return
         val activeReel = _reelsState.value.find { it.id == reelId } ?: selectedReelForPreview.value
         val nowMs = System.currentTimeMillis()
@@ -4951,6 +5854,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             id = nowMs.toInt(),
             reelId = reelId,
             username = user.username.ifBlank { "user" },
+            userUid = myUid,
+            displayName = myDisplayName,
+            userAvatar = myAvatar,
             text = text,
             timestamp = nowMs
         )
@@ -4975,12 +5881,13 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val resolvedDocId = reelFirestoreDocIdById[reelId]
             ?: activeReel?.mediaUrl?.takeIf { it.isNotBlank() }?.let { reelFirestoreDocIdByMediaUrl[it] }
             ?: ""
-        val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty()
         val commentDoc = mapOf(
             "reelId" to reelId.toString(),
             "reelDocId" to resolvedDocId,
             "userUid" to myUid,
             "username" to user.username.ifBlank { "user" },
+            "userName" to myDisplayName,
+            "userAvatar" to myAvatar,
             "text" to text,
             "timestamp" to nowMs,
             "createdAt" to FieldValue.serverTimestamp()
@@ -5051,38 +5958,88 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         return story.copy(mediaUrl = fixedUrl, mediaType = inferredType)
     }
 
-    fun startListeningToStory(username: String) {
+    fun startListeningToStory(username: String, storyDocId: String = "", ownerUid: String = "") {
         storyListenerRegistration?.remove()
         storyListenerRegistration = null
 
+        val cleanDocId = storyDocId.trim()
+        val cleanOwnerUid = ownerUid.trim()
+        val cleanUsername = username.trim()
+
         val cachedStory = allStories.value
-            .firstOrNull { it.ownerUsername.equals(username, ignoreCase = true) }
+            .firstOrNull { candidate ->
+                val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+                (cleanDocId.isNotBlank() && candidate.firestoreDocId == cleanDocId) ||
+                    (cleanOwnerUid.isNotBlank() && cUid == cleanOwnerUid) ||
+                    (cleanOwnerUid.isBlank() && candidate.ownerUsername.equals(cleanUsername, ignoreCase = true))
+            }
             ?.let { normalizeStoryMedia(it) }
         if (cachedStory != null) {
             currentStoryState.value = cachedStory
         }
 
-        storyListenerRegistration = db.collection("stories").document(username)
+        val resolvedDocId = cleanDocId.ifBlank {
+            cachedStory?.firestoreDocId.orEmpty()
+        }.ifBlank {
+            val uid = cleanOwnerUid.ifBlank { resolveUserUid(cleanUsername) }
+            if (uid.isNotBlank()) storyDocIdForUid(uid) else cleanUsername
+        }
+        if (resolvedDocId.isBlank()) return
+
+        storyListenerRegistration = db.collection("stories").document(resolvedDocId)
             .addSnapshotListener { snapshot, _ ->
                 if (snapshot == null) return@addSnapshotListener
                 if (snapshot.exists() && !isDocumentRestricted(snapshot)) {
                     val rawStory = snapshot.toObject(StoryModel::class.java)
                     if (rawStory != null) {
-                        val ownerUid = snapshot.getString("userId")?.takeIf { it.isNotBlank() }
+                        val docOwnerUid = snapshot.getString("userId")?.takeIf { it.isNotBlank() }
                             ?: snapshot.getString("creatorUid")?.takeIf { it.isNotBlank() }
-                            ?: ""
-                        if (ownerUid.isNotBlank()) {
-                            storyCreatorUidByDocId[snapshot.id] = ownerUid
-                            storyCreatorUidByOwner[username.trim().lowercase()] = ownerUid
+                            ?: cleanOwnerUid
+                        val rawOwnerUname = rawStory.ownerUsername.ifBlank {
+                            snapshot.getString("username").orEmpty()
+                        }.ifBlank { cleanUsername }
+                        val matchedUser = resolveMatchedUser(docOwnerUid, rawOwnerUname)
+                        val liveUsername = matchedUser?.username?.takeIf { it.isNotBlank() && it != "user" } ?: rawOwnerUname
+                        val liveName = matchedUser?.name?.takeIf { it.isNotBlank() }
+                            ?: rawStory.ownerName.ifBlank { snapshot.getString("name").orEmpty() }
+                            ?: liveUsername
+                        val liveAvatar = if (matchedUser != null) {
+                            ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedUser.profilePic)
+                        } else {
+                            ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+                                photoURL = snapshot.getString("photoURL"),
+                                profilePic = snapshot.getString("creatorAvatar") ?: snapshot.getString("ownerAvatar"),
+                                avatar = snapshot.getString("avatar")
+                            )
                         }
-                        val normalized = normalizeStoryMedia(rawStory.copy(firestoreDocId = snapshot.id))
+                        if (docOwnerUid.isNotBlank()) {
+                            storyCreatorUidByDocId[snapshot.id] = docOwnerUid
+                            if (liveUsername.isNotBlank()) {
+                                storyCreatorUidByOwner[liveUsername.trim().lowercase()] = docOwnerUid
+                            }
+                        }
+                        val normalized = normalizeStoryMedia(
+                            rawStory.copy(
+                                userId = docOwnerUid,
+                                creatorUid = docOwnerUid,
+                                ownerUsername = liveUsername,
+                                ownerName = liveName,
+                                ownerAvatar = liveAvatar,
+                                firestoreDocId = snapshot.id
+                            )
+                        )
                         val latestLocal = allStories.value
-                            .firstOrNull { it.ownerUsername.equals(username, ignoreCase = true) }
+                            .firstOrNull { candidate ->
+                                val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+                                candidate.firestoreDocId == snapshot.id ||
+                                    (docOwnerUid.isNotBlank() && cUid == docOwnerUid) ||
+                                    (docOwnerUid.isBlank() && candidate.ownerUsername.equals(liveUsername, ignoreCase = true))
+                            }
                             ?.let { normalizeStoryMedia(it) }
                         val resolved = if (latestLocal != null &&
                             latestLocal.timestamp > normalized.timestamp &&
                             latestLocal.mediaUrl.isNotBlank() &&
-                            (username in getPendingUploadDocIds("stories"))
+                            (snapshot.id in getPendingUploadDocIds("stories"))
                         ) {
                             latestLocal.copy(
                                 viewsCount = maxOf(latestLocal.viewsCount, normalized.viewsCount),
@@ -5093,16 +6050,27 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             normalized
                         }
                         currentStoryState.value = resolved
-                        allStories.value = allStories.value.filterNot {
-                            it.ownerUsername.equals(username, ignoreCase = true)
+                        allStories.value = allStories.value.filterNot { candidate ->
+                            val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+                            candidate.firestoreDocId == snapshot.id ||
+                                (docOwnerUid.isNotBlank() && cUid == docOwnerUid) ||
+                                (docOwnerUid.isBlank() && candidate.ownerUsername.equals(liveUsername, ignoreCase = true))
                         } + resolved
                         saveStoriesToPrefs()
                         recalculateCreatorStats()
                     }
-                } else if (isDocumentRestricted(snapshot) || (!snapshot.metadata.isFromCache && username !in getPendingUploadDocIds("stories"))) {
-                    currentStoryState.value = null
-                    allStories.value = allStories.value.filterNot {
-                        it.ownerUsername.equals(username, ignoreCase = true)
+                } else if (isDocumentRestricted(snapshot) || (!snapshot.metadata.isFromCache && resolvedDocId !in getPendingUploadDocIds("stories"))) {
+                    if (currentStoryState.value?.firestoreDocId == resolvedDocId ||
+                        (cleanOwnerUid.isNotBlank() && (currentStoryState.value?.userId == cleanOwnerUid || currentStoryState.value?.creatorUid == cleanOwnerUid)) ||
+                        (cleanOwnerUid.isBlank() && currentStoryState.value?.ownerUsername.equals(cleanUsername, ignoreCase = true))
+                    ) {
+                        currentStoryState.value = null
+                    }
+                    allStories.value = allStories.value.filterNot { candidate ->
+                        val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+                        candidate.firestoreDocId == resolvedDocId ||
+                            (cleanOwnerUid.isNotBlank() && cUid == cleanOwnerUid) ||
+                            (cleanOwnerUid.isBlank() && candidate.ownerUsername.equals(cleanUsername, ignoreCase = true))
                     }
                     saveStoriesToPrefs()
                     recalculateCreatorStats()
@@ -5110,30 +6078,93 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
     }
 
-    fun toggleStoryLike(username: String) {
-        val uid = auth.currentUser?.uid ?: return
-        db.collection("stories").document(username).get().addOnSuccessListener { doc ->
-            val likes = doc.get("likes") as? List<String> ?: emptyList()
-            if (likes.contains(uid)) {
-                doc.reference.update("likes", FieldValue.arrayRemove(uid))
+    fun toggleStoryLike(username: String, storyDocId: String = "", ownerUid: String = "") {
+        val myUid = auth.currentUser?.uid ?: activeUserUid()?.takeIf { it.isNotBlank() } ?: return
+        val myUsername = _profileState.value.username.trim()
+        val matchedStory = allStories.value.firstOrNull { candidate ->
+            val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+            (storyDocId.isNotBlank() && candidate.firestoreDocId == storyDocId) ||
+                (ownerUid.isNotBlank() && cUid == ownerUid) ||
+                candidate.ownerUsername.equals(username, ignoreCase = true)
+        } ?: currentStoryState.value
+        val resolvedDocId = storyDocId.trim()
+            .ifBlank { matchedStory?.firestoreDocId.orEmpty() }
+            .ifBlank { username.trim() }
+        if (resolvedDocId.isBlank()) return
+
+        fun toggleLikesList(likes: List<String>): List<String> {
+            val alreadyLiked = likes.any {
+                it == myUid || (myUsername.isNotBlank() && it.equals(myUsername, ignoreCase = true))
+            }
+            return if (alreadyLiked) {
+                likes.filterNot { it == myUid || (myUsername.isNotBlank() && it.equals(myUsername, ignoreCase = true)) }
             } else {
-                doc.reference.update("likes", FieldValue.arrayUnion(uid))
+                (likes + myUid).distinct()
             }
         }
+
+        allStories.value = allStories.value.map { story ->
+            if (story.firestoreDocId == resolvedDocId ||
+                (ownerUid.isNotBlank() && (story.userId == ownerUid || story.creatorUid == ownerUid))
+            ) {
+                story.copy(likes = toggleLikesList(story.likes))
+            } else story
+        }
+        currentStoryState.value?.let { active ->
+            if (active.firestoreDocId == resolvedDocId ||
+                (ownerUid.isNotBlank() && (active.userId == ownerUid || active.creatorUid == ownerUid))
+            ) {
+                currentStoryState.value = active.copy(likes = toggleLikesList(active.likes))
+            }
+        }
+        saveStoriesToPrefs()
+
+        db.collection("stories").document(resolvedDocId).get().addOnSuccessListener { doc ->
+            if (!doc.exists()) return@addOnSuccessListener
+            val likes = (doc.get("likes") as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
+            val alreadyLiked = likes.any {
+                it == myUid || (myUsername.isNotBlank() && it.equals(myUsername, ignoreCase = true))
+            }
+            val nextLikes = if (alreadyLiked) {
+                likes.filterNot { it == myUid || (myUsername.isNotBlank() && it.equals(myUsername, ignoreCase = true)) }
+            } else {
+                (likes + myUid).distinct()
+            }
+            doc.reference.update("likes", nextLikes)
+        }
     }
-    fun deleteStory(username: String, onComplete: () -> Unit) {
+
+    fun deleteStory(
+        username: String,
+        storyDocId: String = "",
+        ownerUid: String = "",
+        onComplete: () -> Unit
+    ) {
         viewModelScope.launch {
             val trimmedUsername = username.trim()
-            val ownerUid = resolveUserUid(trimmedUsername)
-            if (!isOwnedByCurrentUser(trimmedUsername, ownerUid)) {
+            val cleanStoryDocId = storyDocId.trim()
+            val myUid = activeUserUid()?.trim().orEmpty()
+            val resolvedOwnerUid = ownerUid.trim()
+                .ifBlank { storyCreatorUidByDocId[cleanStoryDocId].orEmpty() }
+                .ifBlank { resolveUserUid(trimmedUsername) }
+            if (!isOwnedByCurrentUser(trimmedUsername, resolvedOwnerUid)) {
                 android.util.Log.w("YouSnapViewModel", "Blocked unauthorized story delete attempt for @$trimmedUsername")
                 Toast.makeText(app, "You can only delete your own stories.", Toast.LENGTH_SHORT).show()
                 return@launch
             }
             val safeOwner = trimmedUsername.lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(32)
-            val matchingStories = allStories.value.filter { it.ownerUsername.equals(trimmedUsername, ignoreCase = true) }
-            val currentStory = currentStoryState.value?.takeIf { it.ownerUsername.equals(trimmedUsername, ignoreCase = true) }
-            val storiesToDelete = (matchingStories + listOfNotNull(currentStory)).distinctBy { "${it.storyId}_${it.mediaUrl}_${it.firestoreDocId}" }
+            fun matchesTargetStory(candidate: StoryModel): Boolean {
+                val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+                return when {
+                    cleanStoryDocId.isNotBlank() && candidate.firestoreDocId == cleanStoryDocId -> true
+                    resolvedOwnerUid.isNotBlank() && cUid.isNotBlank() -> cUid == resolvedOwnerUid
+                    else -> candidate.ownerUsername.equals(trimmedUsername, ignoreCase = true)
+                }
+            }
+            val matchingStories = allStories.value.filter(::matchesTargetStory)
+            val currentStory = currentStoryState.value?.takeIf(::matchesTargetStory)
+            val storiesToDelete = (matchingStories + listOfNotNull(currentStory))
+                .distinctBy { "${it.storyId}_${it.mediaUrl}_${it.firestoreDocId}" }
 
             // 1. Immediately remove locally so UI updates right away
             storiesToDelete.forEach { story ->
@@ -5141,24 +6172,42 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     markUrlDeleted(story.mediaUrl)
                 }
             }
-            allStories.value = allStories.value.filterNot { it.ownerUsername.equals(trimmedUsername, ignoreCase = true) }
+            allStories.value = allStories.value.filterNot(::matchesTargetStory)
             if (currentStory != null) {
                 currentStoryState.value = null
             }
             saveStoriesToPrefs()
             recalculateCreatorStats()
 
-            // 2. Discover & delete from Firestore "stories" collection + collect all remote media URLs
+            // 2. Discover & delete only this owner's documents from Firestore "stories" collection
             val mediaUrlsToDelete = storiesToDelete.map { it.mediaUrl }.filter { it.isNotBlank() }.toMutableList()
             var firestoreErrorMsg: String? = null
 
             withContext(Dispatchers.IO) {
                 try {
                     val refsToDelete = linkedMapOf<String, DocumentReference>()
+                    fun belongsToCaller(snap: DocumentSnapshot): Boolean {
+                        val docOwnerUid = snap.getString("userId")?.takeIf { it.isNotBlank() }
+                            ?: snap.getString("creatorUid")?.takeIf { it.isNotBlank() }
+                            ?: ""
+                        return if (myUid.isNotBlank() && docOwnerUid.isNotBlank()) {
+                            docOwnerUid == myUid
+                        } else {
+                            val docOwnerUname = snap.getString("ownerUsername")?.ifBlank { null }
+                                ?: snap.getString("username")
+                                ?: ""
+                            isOwnedByCurrentUser(docOwnerUname, docOwnerUid)
+                        }
+                    }
+
                     val explicitDocIds = (
-                        listOf(trimmedUsername, trimmedUsername.lowercase(), safeOwner) +
-                            storiesToDelete.map { it.firestoreDocId } +
-                            storiesToDelete.map { it.storyId }
+                        listOfNotNull(
+                            cleanStoryDocId.takeIf { it.isNotBlank() },
+                            myUid.takeIf { it.isNotBlank() }?.let { storyDocIdForUid(it) },
+                            trimmedUsername.takeIf { it.isNotBlank() },
+                            trimmedUsername.lowercase().takeIf { it.isNotBlank() },
+                            safeOwner.takeIf { it.isNotBlank() }
+                        ) + storiesToDelete.map { it.firestoreDocId }
                         )
                         .map { it.trim() }
                         .filter { it.isNotBlank() }
@@ -5167,74 +6216,34 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     for (docId in explicitDocIds) {
                         val ref = db.collection("stories").document(docId)
                         val snap = fetchExistingDocSnapshot(ref)
-                        if (snap != null) {
+                        if (snap != null && belongsToCaller(snap)) {
                             refsToDelete[ref.path] = ref
                             mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(snap))
                         }
                     }
 
-                    val usernameVariants = listOf(trimmedUsername, trimmedUsername.lowercase(), safeOwner)
-                        .filter { it.isNotBlank() }
-                        .distinct()
-                    for (uname in usernameVariants) {
-                        try {
-                            val byOwnerUsername = awaitTask(db.collection("stories").whereEqualTo("ownerUsername", uname).get())
-                            byOwnerUsername.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                            }
-                        } catch (_: Exception) {}
-                        try {
-                            val byUsername = awaitTask(db.collection("stories").whereEqualTo("username", uname).get())
-                            byUsername.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                            }
-                        } catch (_: Exception) {}
-                    }
-
-                    storiesToDelete.forEach { story ->
-                        for (urlVariant in buildMediaUrlVariants(story.mediaUrl)) {
-                            try {
-                                val byUrl = awaitTask(db.collection("stories").whereEqualTo("mediaUrl", urlVariant).get())
-                                byUrl.documents.forEach { doc ->
-                                    refsToDelete[doc.reference.path] = doc.reference
-                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                                }
-                            } catch (_: Exception) {}
-                        }
-                        if (story.storyId.isNotBlank()) {
-                            try {
-                                val byStoryId = awaitTask(db.collection("stories").whereEqualTo("storyId", story.storyId).get())
-                                byStoryId.documents.forEach { doc ->
-                                    refsToDelete[doc.reference.path] = doc.reference
-                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    }
-
                     val uidCandidates = buildList {
-                        if (trimmedUsername.equals(_profileState.value.username.trim(), ignoreCase = true)) {
-                            auth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let { add(it) }
-                            resolveUploadUserId("").takeIf { it.isNotBlank() }?.let { add(it) }
-                        }
-                        resolveUidForUsername(trimmedUsername)?.takeIf { it.isNotBlank() }?.let { add(it) }
-                        storyCreatorUidByOwner[trimmedUsername.lowercase()]?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        auth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        if (myUid.isNotBlank()) add(myUid)
+                        if (resolvedOwnerUid.isNotBlank() && resolvedOwnerUid == myUid) add(resolvedOwnerUid)
                     }.distinct()
                     for (uid in uidCandidates) {
                         try {
                             val byUserId = awaitTask(db.collection("stories").whereEqualTo("userId", uid).get())
                             byUserId.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
+                                if (belongsToCaller(doc)) {
+                                    refsToDelete[doc.reference.path] = doc.reference
+                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
+                                }
                             }
                         } catch (_: Exception) {}
                         try {
                             val byCreatorUid = awaitTask(db.collection("stories").whereEqualTo("creatorUid", uid).get())
                             byCreatorUid.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
+                                if (belongsToCaller(doc)) {
+                                    refsToDelete[doc.reference.path] = doc.reference
+                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
+                                }
                             }
                         } catch (_: Exception) {}
                     }
@@ -5273,6 +6282,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             refreshHomeFeed(showIndicator = false)
             onComplete()
         }
+    }
+
+    fun deleteStory(username: String, onComplete: () -> Unit) {
+        deleteStory(username = username, storyDocId = "", ownerUid = "", onComplete = onComplete)
     }
 
     fun toggleHighQualityUploads() {
@@ -5895,13 +6908,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         onSuccess()
     }
 
-    fun followBackUser(notifId: String, username: String) {
-        val alreadyFollowing = otherUserIsFollowing.value.entries
-            .firstOrNull { it.key.equals(username, ignoreCase = true) }?.value ?: false
-        if (!alreadyFollowing) {
-            toggleFollowUser(targetUsername = username)
-        }
+    fun followBackUser(notifId: String, username: String, targetUid: String = "") {
         val targetItem = notifications.value.firstOrNull { it.id == notifId || it.docPath == notifId }
+        val resolvedUid = targetUid.trim().ifBlank { targetItem?.senderUid.orEmpty() }
+        if (!isFollowingUser(username, resolvedUid)) {
+            toggleFollowUser(targetUsername = username, targetUid = resolvedUid)
+        }
         notifications.value = notifications.value.map {
             if (it.id == notifId || it.docPath == notifId) {
                 it.copy(isFollowingBack = true, isRead = true, read = true)
@@ -5921,7 +6933,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
     fun followBackUser(notifId: Int, username: String) {
-        followBackUser(notifId.toString(), username)
+        followBackUser(notifId.toString(), username, "")
     }
 
     private fun markBroadcastReadLocally(uid: String, docId: String) {
@@ -6102,27 +7114,132 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun loadFollowingFromFirestore() {
-        val myUid = activeUserUid().orEmpty()
-        val myUsername = _profileState.value.username.ifBlank { "user" }
-        val followerKey = myUid.ifBlank { myUsername }
-        if (followerKey.isBlank()) return
+    private fun followingPrefsKey(uid: String): String {
+        return "following_records_" + uid.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_")
+    }
 
-        db.collection("follows").whereEqualTo("followerUid", followerKey).get()
-            .addOnSuccessListener { snapshot ->
-                val map = otherUserIsFollowing.value.toMutableMap()
-                snapshot.documents.forEach { doc ->
-                    val target = doc.getString("targetUsername").orEmpty()
-                    if (target.isNotBlank()) map[target] = true
-                }
-                otherUserIsFollowing.value = map
-                _reelsState.value = _reelsState.value.map { reel ->
-                    val following = map.entries.firstOrNull {
-                        it.key.equals(reel.creatorUsername, ignoreCase = true)
-                    }?.value ?: false
-                    reel.copy(isFollowingCreator = following)
+    private fun saveFollowingToPrefs(uid: String) {
+        if (uid.isBlank()) return
+        try {
+            val records = synchronized(followDocRecordsLock) { cachedFollowRecords.toList() }
+            val arr = JSONArray()
+            records.forEach { (docId, targetUid, targetUsername) ->
+                arr.put(JSONObject().apply {
+                    put("docId", docId)
+                    put("targetUid", targetUid)
+                    put("targetUsername", targetUsername)
+                })
+            }
+            prefs.edit().putString(followingPrefsKey(uid), arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun restoreCachedFollowingImmediate(uid: String) {
+        if (uid.isBlank()) return
+        try {
+            val raw = prefs.getString(followingPrefsKey(uid), null) ?: return
+            val arr = JSONArray(raw)
+            val records = mutableListOf<Triple<String, String, String>>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                records.add(
+                    Triple(
+                        o.optString("docId", ""),
+                        o.optString("targetUid", ""),
+                        o.optString("targetUsername", "")
+                    )
+                )
+            }
+            synchronized(followDocRecordsLock) {
+                cachedFollowRecords.clear()
+                cachedFollowRecords.addAll(records)
+            }
+            applyFollowRecordsToState(records)
+        } catch (_: Exception) {}
+    }
+
+    private fun applyFollowRecordsToState(records: List<Triple<String, String, String>>) {
+        val nextUids = mutableSetOf<String>()
+        val nextMap = mutableMapOf<String, Boolean>()
+        records.forEach { (_, rawTargetUid, rawTargetUsername) ->
+            val tUid = rawTargetUid.trim()
+            val tUsername = rawTargetUsername.trim().removePrefix("@").trim()
+            if (tUid.isNotBlank()) {
+                nextUids.add(tUid)
+                nextMap[tUid] = true
+                userProfileByUidMap[tUid]?.username?.trim()?.takeIf { it.isNotBlank() }?.let { liveUname ->
+                    nextMap[liveUname] = true
                 }
             }
+            if (tUsername.isNotBlank()) {
+                nextMap[tUsername] = true
+            }
+        }
+        followedTargetUids.value = nextUids
+        otherUserIsFollowing.value = nextMap
+        _reelsState.value = _reelsState.value.map { reel ->
+            val following = isFollowingUser(reel.creatorUsername, reel.creatorUid)
+            if (reel.isFollowingCreator != following) reel.copy(isFollowingCreator = following) else reel
+        }
+        notifications.value = notifications.value.map { notif ->
+            if (notif.type.equals("follow", ignoreCase = true)) {
+                val following = isFollowingUser(notif.username, notif.senderUid)
+                if (following != notif.isFollowingBack) notif.copy(isFollowingBack = following) else notif
+            } else notif
+        }
+    }
+
+    private fun stopListeningToFollowing() {
+        followsListener?.remove()
+        followsListener = null
+    }
+
+    private fun startListeningToFollowing() {
+        val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty().trim()
+        if (myUid.isBlank()) return
+        stopListeningToFollowing()
+        followsListener = db.collection("follows")
+            .whereEqualTo("followerUid", myUid)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    android.util.Log.w("YouSnapViewModel", "Follows listener error: ${error.message}")
+                    return@addSnapshotListener
+                }
+                if (snapshot == null) return@addSnapshotListener
+                val records = snapshot.documents.map { doc ->
+                    Triple(
+                        doc.id,
+                        doc.getString("targetUid")?.trim().orEmpty(),
+                        doc.getString("targetUsername")?.trim().orEmpty()
+                    )
+                }
+                synchronized(followDocRecordsLock) {
+                    cachedFollowRecords.clear()
+                    cachedFollowRecords.addAll(records)
+                }
+                applyFollowRecordsToState(records)
+                saveFollowingToPrefs(myUid)
+
+                val distinctFollowingCount = records.mapNotNull { (_, tUid, tName) ->
+                    tUid.ifBlank { tName.lowercase() }.takeIf { it.isNotBlank() }
+                }.distinct().size
+                if (!snapshot.metadata.isFromCache || distinctFollowingCount > 0) {
+                    myFollowingCount.value = distinctFollowingCount
+                    if (_profileState.value.followingCount != distinctFollowingCount) {
+                        val updated = _profileState.value.copy(followingCount = distinctFollowingCount)
+                        _profileState.value = updated
+                        saveProfileToPrefs(updated, myUid)
+                        if (auth.currentUser?.uid == myUid) {
+                            db.collection("users").document(myUid)
+                                .set(mapOf("followingCount" to distinctFollowingCount), SetOptions.merge())
+                        }
+                    }
+                }
+            }
+    }
+
+    private fun loadFollowingFromFirestore() {
+        startListeningToFollowing()
     }
 
     private fun createAndPushFirestoreNotification(
@@ -6325,10 +7442,17 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 !rawIsUnread
             val effectiveReadBool = if (effectiveIsRead) true else (readField ?: false)
 
-            val followingMap = otherUserIsFollowing.value
+            val rawSenderUid = doc.getString("senderUid").orEmpty().trim()
+            val matchedSender = if (!isAdminOrBroadcast) {
+                resolveMatchedUser(rawSenderUid, senderUsername)
+            } else null
+            if (!isAdminOrBroadcast && matchedSender == null && rawSenderUid.isNotBlank()) {
+                ensureUsersLoadedForUids(listOf(rawSenderUid))
+            }
+            val liveSenderUsername = matchedSender?.username?.takeIf { it.isNotBlank() && it != "user" }
+                ?: senderUsername
             val isFollowingBack = doc.getBoolean("isFollowingBack") == true ||
-                (senderUsername.isNotBlank() &&
-                    followingMap.entries.firstOrNull { it.key.equals(senderUsername, ignoreCase = true) }?.value == true)
+                isFollowingUser(liveSenderUsername, rawSenderUid)
 
             val resolvedTitle = when {
                 title.isNotBlank() -> title
@@ -6336,8 +7460,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 type == "admin_message" -> "Admin Message"
                 else -> ""
             }
-            val resolvedSenderName = doc.getString("senderName").orEmpty().ifBlank {
-                if (isAdminOrBroadcast) resolvedTitle else senderUsername
+            val resolvedSenderName = when {
+                isAdminOrBroadcast -> doc.getString("senderName").orEmpty().ifBlank { resolvedTitle }
+                matchedSender?.name?.isNotBlank() == true -> matchedSender.name
+                else -> doc.getString("senderName").orEmpty().ifBlank { liveSenderUsername }
+            }
+            val resolvedSenderAvatar = if (matchedSender != null && !isAdminOrBroadcast) {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(matchedSender.profilePic)
+            } else {
+                ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("senderAvatar").orEmpty())
             }
 
             return NotificationEntity(
@@ -6345,10 +7476,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 type = type,
                 title = resolvedTitle,
                 message = message,
-                username = senderUsername,
-                senderUid = doc.getString("senderUid").orEmpty(),
+                username = liveSenderUsername,
+                senderUid = rawSenderUid,
                 senderName = resolvedSenderName,
-                userAvatarUrl = doc.getString("senderAvatar").orEmpty(),
+                userAvatarUrl = resolvedSenderAvatar,
                 userId = userId,
                 recipientId = recipientId,
                 recipientUid = recipientUid,
@@ -6854,20 +7985,52 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
     }
 
-    fun recordStoryView(username: String) {
-        logStoryAdViewOnce(username)
-        val myUser = profileState.value.username
+    fun recordStoryView(username: String, storyDocId: String = "", ownerUid: String = "") {
+        val cleanDocId = storyDocId.trim()
+        val cleanOwnerUid = ownerUid.trim()
+        val targetStory = allStories.value.firstOrNull { candidate ->
+            val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+            (cleanDocId.isNotBlank() && candidate.firestoreDocId == cleanDocId) ||
+                (cleanOwnerUid.isNotBlank() && cUid == cleanOwnerUid) ||
+                candidate.ownerUsername.equals(username, ignoreCase = true)
+        } ?: currentStoryState.value
+        val resolvedDocId = cleanDocId.ifBlank { targetStory?.firestoreDocId.orEmpty() }.ifBlank { username.trim() }
+        if (resolvedDocId.isBlank()) return
+
+        logStoryAdViewOnce(username, targetStory)
+
+        val myUid = (auth.currentUser?.uid ?: activeUserUid()).orEmpty().trim()
+        val myUser = profileState.value.username.trim()
+        val viewerEntry = myUid.ifBlank { myUser }
+        val alreadyRecordedInSession = !viewedStoryDocIds.add(resolvedDocId)
+        val alreadyInViewers = targetStory?.viewerIds?.any {
+            (myUid.isNotBlank() && it == myUid) || (myUser.isNotBlank() && it.equals(myUser, ignoreCase = true))
+        } == true
+        if (alreadyRecordedInSession || alreadyInViewers) {
+            return
+        }
+
         allStories.value = allStories.value.map { story ->
-            if (story.ownerUsername.equals(username, ignoreCase = true)) {
-                val updatedViewers = if (myUser.isNotBlank() && !story.viewerIds.contains(myUser)) {
-                    story.viewerIds + myUser
+            val cUid = story.userId.ifBlank { story.creatorUid }.trim()
+            val matches = story.firestoreDocId == resolvedDocId ||
+                (cleanOwnerUid.isNotBlank() && cUid == cleanOwnerUid) ||
+                (cleanOwnerUid.isBlank() && story.ownerUsername.equals(username, ignoreCase = true))
+            if (matches) {
+                val updatedViewers = if (viewerEntry.isNotBlank() && !story.viewerIds.contains(viewerEntry)) {
+                    story.viewerIds + viewerEntry
                 } else story.viewerIds
                 story.copy(viewerIds = updatedViewers, viewsCount = story.viewsCount + 1)
             } else story
         }
         saveStoriesToPrefs()
         recalculateCreatorStats()
-        db.collection("stories").document(username).update("viewerIds", FieldValue.arrayUnion(myUser), "viewsCount", FieldValue.increment(1))
+        if (viewerEntry.isNotBlank()) {
+            db.collection("stories").document(resolvedDocId)
+                .update("viewerIds", FieldValue.arrayUnion(viewerEntry), "viewsCount", FieldValue.increment(1))
+        } else {
+            db.collection("stories").document(resolvedDocId)
+                .update("viewsCount", FieldValue.increment(1))
+        }
     }
 
     fun stopListeningToStory() {
@@ -6878,26 +8041,51 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     
     fun getViewerProfilesForStory(story: StoryModel?): List<ViewerProfile> {
         if (story == null) return emptyList()
-        return story.viewerIds.map { username ->
+        val missingUids = mutableListOf<String>()
+        val list = story.viewerIds.distinct().map { entry ->
+            val matched = userProfileByUidMap[entry] ?: resolveMatchedUser(entry, entry)
+            if (matched == null && !entry.contains(" ") && entry.length >= 20) {
+                missingUids.add(entry)
+            }
+            val uname = matched?.username?.takeIf { it.isNotBlank() && it != "user" } ?: entry
+            val displayName = matched?.name?.takeIf { it.isNotBlank() } ?: uname
+            val avatar = matched?.profilePic.orEmpty()
+            val mappedUid = userUidByUsername[uname.trim().lowercase()] ?: entry
+            val hasLiked = story.likes.any {
+                it == entry || it == mappedUid || it.equals(uname, ignoreCase = true)
+            }
             ViewerProfile(
-                username = username,
-                name = username,
-                initials = username.take(2).uppercase(),
-                hasLiked = story.likes.contains(username)
+                username = uname,
+                name = displayName,
+                initials = displayName.ifBlank { uname }.take(2).uppercase(),
+                avatar = avatar,
+                hasLiked = hasLiked
             )
         }
+        if (missingUids.isNotEmpty()) {
+            ensureUsersLoadedForUids(missingUids)
+        }
+        return list
     }
 
-    fun reportStory(storyOwner: String, reason: String, details: String, storyDocId: String = "") {
+    fun reportStory(
+        storyOwner: String,
+        reason: String,
+        details: String,
+        storyDocId: String = "",
+        ownerUid: String = ""
+    ) {
         val matchedStory = allStories.value.firstOrNull {
             (storyDocId.isNotBlank() && it.firestoreDocId == storyDocId) ||
+                (ownerUid.isNotBlank() && (it.userId == ownerUid || it.creatorUid == ownerUid)) ||
                 it.ownerUsername.equals(storyOwner, ignoreCase = true)
         }
         val resolvedDocId = storyDocId.ifBlank { matchedStory?.firestoreDocId.orEmpty() }
             .ifBlank { storyOwner }
-        val knownUid = storyCreatorUidByDocId[resolvedDocId]
-            ?: storyCreatorUidByOwner[storyOwner.trim().lowercase()]
-            ?: ""
+        val knownUid = ownerUid.trim()
+            .ifBlank { matchedStory?.userId?.ifBlank { matchedStory.creatorUid }.orEmpty() }
+            .ifBlank { storyCreatorUidByDocId[resolvedDocId].orEmpty() }
+            .ifBlank { storyCreatorUidByOwner[storyOwner.trim().lowercase()].orEmpty() }
 
         submitViolationReport(
             reportedCollection = "stories",
@@ -7527,6 +8715,177 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     
     fun toggleUserPrivacy(isPrivate: Boolean) { togglePrivateAccount(isPrivate) }
 
+    private suspend fun isUsernameTakenByAnotherUser(cleanUsername: String, currentUid: String): Boolean = withContext(Dispatchers.IO) {
+        val clean = cleanUsername.trim().removePrefix("@").trim()
+        val lower = clean.lowercase()
+        if (lower.isBlank()) return@withContext false
+
+        if (userProfileByUidMap.entries.any { (uid, profile) ->
+                uid != currentUid && profile.username.trim().removePrefix("@").equals(clean, ignoreCase = true)
+            }
+        ) {
+            return@withContext true
+        }
+
+        try {
+            val mapSnap = withTimeoutOrNull(5000L) {
+                awaitTask(db.collection("usernames").document(lower).get(Source.SERVER))
+            } ?: withTimeoutOrNull(4000L) {
+                awaitTask(db.collection("usernames").document(lower).get())
+            }
+            if (mapSnap != null && mapSnap.exists()) {
+                val ownerUid = mapSnap.getString("uid")?.trim().orEmpty()
+                if (ownerUid.isNotBlank() && ownerUid != currentUid) {
+                    return@withContext true
+                }
+            }
+        } catch (_: Exception) {}
+
+        val queries = listOf(
+            db.collection("users").whereEqualTo("usernameLower", lower).limit(5),
+            db.collection("users").whereEqualTo("username", clean).limit(5),
+            db.collection("users").whereEqualTo("username", lower).limit(5),
+            db.collection("users").whereEqualTo("username", lower.replaceFirstChar { it.uppercase() }).limit(5)
+        ).distinct()
+
+        for (q in queries) {
+            try {
+                val snap = withTimeoutOrNull(5000L) { awaitTask(q.get(Source.SERVER)) }
+                    ?: withTimeoutOrNull(4000L) { awaitTask(q.get()) }
+                val conflict = snap?.documents?.any { doc ->
+                    val status = doc.getString("status")?.trim().orEmpty()
+                    val isDeleted = doc.getBoolean("isDeleted") == true ||
+                        doc.getBoolean("deleted") == true ||
+                        status.equals("Deleted", ignoreCase = true)
+                    !isDeleted && doc.id != currentUid
+                } == true
+                if (conflict) return@withContext true
+            } catch (_: Exception) {}
+        }
+
+        try {
+            val allSnap = withTimeoutOrNull(6000L) {
+                awaitTask(db.collection("users").limit(500).get(Source.SERVER))
+            } ?: withTimeoutOrNull(4000L) {
+                awaitTask(db.collection("users").limit(500).get())
+            }
+            val found = allSnap?.documents?.any { doc ->
+                val status = doc.getString("status")?.trim().orEmpty()
+                val isDeleted = doc.getBoolean("isDeleted") == true ||
+                    doc.getBoolean("deleted") == true ||
+                    status.equals("Deleted", ignoreCase = true)
+                !isDeleted &&
+                    doc.id != currentUid &&
+                    doc.getString("username")?.trim()?.removePrefix("@").equals(clean, ignoreCase = true)
+            } == true
+            if (found) return@withContext true
+        } catch (_: Exception) {}
+
+        false
+    }
+
+    private suspend fun claimUsernameIndex(
+        uid: String,
+        username: String,
+        email: String,
+        oldUsername: String = ""
+    ) {
+        val clean = username.trim().removePrefix("@").trim()
+        val lower = clean.lowercase().take(64)
+        if (uid.isBlank() || lower.isBlank()) return
+        try {
+            val data = mapOf(
+                "uid" to uid,
+                "username" to clean,
+                "usernameLower" to lower,
+                "email" to email.trim().lowercase(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            awaitTask(db.collection("usernames").document(lower).set(data, SetOptions.merge()))
+            val oldLower = oldUsername.trim().removePrefix("@").lowercase().take(64)
+            if (oldLower.isNotBlank() && oldLower != lower) {
+                val oldDoc = try {
+                    withTimeoutOrNull(3000L) { awaitTask(db.collection("usernames").document(oldLower).get()) }
+                } catch (_: Exception) { null }
+                if (oldDoc != null && oldDoc.exists() && oldDoc.getString("uid") == uid) {
+                    try { awaitTask(oldDoc.reference.delete()) } catch (_: Exception) {}
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("YouSnapViewModel", "claimUsernameIndex notice: ${e.message}")
+        }
+    }
+
+    private suspend fun resolveAvailableUsername(baseRaw: String, currentUid: String): String {
+        val base = baseRaw.trim().removePrefix("@")
+            .lowercase()
+            .replace(Regex("[^a-z0-9_.]"), "")
+            .ifEmpty { "user" }
+            .take(40)
+        if (!isUsernameTakenByAnotherUser(base, currentUid)) {
+            return base
+        }
+        for (i in 1..20) {
+            val candidate = "${base}$i"
+            if (!isUsernameTakenByAnotherUser(candidate, currentUid)) {
+                return candidate
+            }
+        }
+        val uidSuffix = currentUid.replace(Regex("[^a-zA-Z0-9]"), "").lowercase().take(5).ifBlank { "1" }
+        return "${base}_${uidSuffix}"
+    }
+
+    private fun propagateProfileUpdatesToContent(
+        uid: String,
+        cleanName: String,
+        cleanUsername: String,
+        remotePhotoUrl: String
+    ) {
+        if (uid.isBlank()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val mediaUpdates = mapOf(
+                "name" to cleanName,
+                "username" to cleanUsername,
+                "creatorAvatar" to remotePhotoUrl,
+                "photoURL" to remotePhotoUrl
+            )
+            val storyUpdates = mapOf(
+                "name" to cleanName,
+                "ownerName" to cleanName,
+                "username" to cleanUsername,
+                "ownerUsername" to cleanUsername,
+                "ownerAvatar" to remotePhotoUrl,
+                "creatorAvatar" to remotePhotoUrl,
+                "photoURL" to remotePhotoUrl
+            )
+            val commentUpdates = mapOf(
+                "username" to cleanUsername,
+                "userName" to cleanName,
+                "userAvatar" to remotePhotoUrl
+            )
+
+            suspend fun updateDocsInCollection(collection: String, uidFields: List<String>, payload: Map<String, Any>) {
+                val refs = linkedMapOf<String, DocumentReference>()
+                for (field in uidFields) {
+                    try {
+                        val snap = awaitTask(db.collection(collection).whereEqualTo(field, uid).get())
+                        snap.documents.forEach { refs[it.reference.path] = it.reference }
+                    } catch (_: Exception) {}
+                }
+                refs.values.forEach { ref ->
+                    try { awaitTask(ref.update(payload)) } catch (_: Exception) {}
+                }
+            }
+
+            updateDocsInCollection("posts", listOf("userId", "creatorUid"), mediaUpdates)
+            updateDocsInCollection("reels", listOf("userId", "creatorUid"), mediaUpdates)
+            updateDocsInCollection("videos", listOf("userId", "creatorUid"), mediaUpdates)
+            updateDocsInCollection("stories", listOf("userId", "creatorUid"), storyUpdates)
+            updateDocsInCollection("comments", listOf("userUid"), commentUpdates)
+            updateDocsInCollection("reels_comments", listOf("userUid"), commentUpdates)
+        }
+    }
+
     fun updateProfile(
         name: String,
         username: String,
@@ -7544,7 +8903,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
         val oldProfile = _profileState.value
         val oldUsername = oldProfile.username
-        val cleanUsername = username.trim().ifEmpty { oldUsername }
+        val cleanUsername = username.trim().removePrefix("@").trim().ifEmpty { oldUsername }
         val cleanName = name.trim().ifEmpty { oldProfile.name }
         if (cleanUsername.isBlank() || cleanName.isBlank()) {
             onComplete(false, "Name and username cannot be empty.")
@@ -7553,6 +8912,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             try {
+                if (isUsernameTakenByAnotherUser(cleanUsername, uid)) {
+                    onComplete(false, "This username is already taken")
+                    return@launch
+                }
+
                 // 1. If a local image (content://, file://, or file path) was selected, upload to
                 // Firebase Storage first and retrieve the real https:// download URL.
                 val finalRemotePhotoUrl = if (ProfilePhotoUtils.isLocalImageReference(profilePic)) {
@@ -7568,12 +8932,13 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     ProfilePhotoUtils.normalizeRemotePhotoUrl(profilePic)
                 }
 
-                // 2. Immediately update Cloud Firestore users/{uid} with photoURL, profilePic, and avatar.
+                // 2. Immediately update Cloud Firestore users/{uid} with photoURL, profilePic, avatar, and usernameLower.
                 val profileLink = DeepLinkHelper.buildProfileUrl(uid)
                 profileLinkByUid[uid] = profileLink
                 val updates = mutableMapOf<String, Any>(
                     "name" to cleanName,
                     "username" to cleanUsername,
+                    "usernameLower" to cleanUsername.lowercase(),
                     "bio" to bio.trim(),
                     "category" to category.trim(),
                     "photoURL" to finalRemotePhotoUrl,
@@ -7591,6 +8956,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     if (!synced) {
                         throw Exception("Timed out while updating profile in Firestore. Please check your internet connection.")
                     }
+                    claimUsernameIndex(
+                        uid = uid,
+                        username = cleanUsername,
+                        email = oldProfile.email,
+                        oldUsername = oldUsername
+                    )
                 }
 
                 // 3. Keep Firebase Auth user profile synced with displayName and https:// photoUrl.
@@ -7611,11 +8982,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     category = category.trim(),
                     profilePic = finalRemotePhotoUrl
                 )
+                registerResolvedUser(uid, updatedProfile)
+                usersByUid.value = userProfileByUidMap.toMap()
                 _profileState.value = updatedProfile
                 saveProfileToPrefs(updatedProfile, uid)
 
                 allUsers.value = allUsers.value.map { user ->
-                    if (user.email.equals(updatedProfile.email, ignoreCase = true) ||
+                    val existingUid = resolveUserUid(user.username)
+                    if (existingUid == uid ||
+                        (user.email.isNotBlank() && user.email.equals(updatedProfile.email, ignoreCase = true)) ||
                         user.username.equals(oldUsername, ignoreCase = true) ||
                         user.username.equals(cleanUsername, ignoreCase = true)
                     ) {
@@ -7627,33 +9002,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     oldProfile.name != cleanName ||
                     oldProfile.profilePic != finalRemotePhotoUrl
 
+                reconcileContentWithUsers()
                 if (hasNameOrAvatarOrUsernameChange) {
-                    personalPhotosState.value = personalPhotosState.value.map {
-                        if (it.creatorUsername.equals(oldUsername, ignoreCase = true) || it.creatorUid == uid) {
-                            it.copy(
-                                creatorUsername = cleanUsername,
-                                creatorName = cleanName,
-                                creatorAvatar = finalRemotePhotoUrl
-                            )
-                        } else it
-                    }
-                    savePersonalPhotosToPrefs()
-                    _reelsState.value = _reelsState.value.map {
-                        if (it.creatorUsername.equals(oldUsername, ignoreCase = true) || it.creatorUid == uid) {
-                            it.copy(
-                                creatorUsername = cleanUsername,
-                                creatorName = cleanName,
-                                creatorProfilePic = finalRemotePhotoUrl
-                            )
-                        } else it
-                    }
-                    saveReelsToPrefs()
-                    allStories.value = allStories.value.map {
-                        if (it.ownerUsername.equals(oldUsername, ignoreCase = true)) {
-                            it.copy(ownerUsername = cleanUsername)
-                        } else it
-                    }
-                    saveStoriesToPrefs()
+                    propagateProfileUpdatesToContent(uid, cleanName, cleanUsername, finalRemotePhotoUrl)
                 }
                 recalculateCreatorStats()
                 fetchAndSyncUserProfile()
@@ -7796,19 +9147,27 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 val userDocRef = db.collection("users").document(uid)
                 userDocRef.get().addOnSuccessListener { doc ->
                     if (!doc.exists()) {
-                        userDocRef.set(buildUserDocMap(initialProfile, uid), SetOptions.merge())
-                            .addOnSuccessListener {
+                        viewModelScope.launch {
+                            try {
+                                val uniqueUsername = resolveAvailableUsername(initialProfile.username, uid)
+                                val uniqueInitialProfile = initialProfile.copy(username = uniqueUsername)
+                                withContext(Dispatchers.IO) {
+                                    awaitTask(userDocRef.set(buildUserDocMap(uniqueInitialProfile, uid), SetOptions.merge()))
+                                    claimUsernameIndex(uid, uniqueUsername, normalizedEmail)
+                                }
                                 isAccountCreationInProgress = false
                                 prefs.edit().remove("pending_logout_signout").apply()
-                                _profileState.value = initialProfile
-                                myFollowersCount.value = initialProfile.followersCount
-                                myFollowingCount.value = initialProfile.followingCount
-                                monetizationStatus.value = normalizeMonetizationStatus(initialProfile.monetizationStatus)
-                                saveProfileToPrefs(initialProfile, uid)
+                                registerResolvedUser(uid, uniqueInitialProfile)
+                                usersByUid.value = userProfileByUidMap.toMap()
+                                _profileState.value = uniqueInitialProfile
+                                myFollowersCount.value = uniqueInitialProfile.followersCount
+                                myFollowingCount.value = uniqueInitialProfile.followingCount
+                                monetizationStatus.value = normalizeMonetizationStatus(uniqueInitialProfile.monetizationStatus)
+                                saveProfileToPrefs(uniqueInitialProfile, uid)
                                 recordRegisteredGoogleEmail(normalizedEmail)
                                 loadProfileVisitsFromPrefs()
                                 recalculateCreatorStats()
-                                loadFollowingFromFirestore()
+                                startListeningToFollowing()
                                 startListeningToNotifications()
                                 startListeningToAccountStatus()
                                 registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
@@ -7817,12 +9176,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 syncFcmToken()
                                 refreshHomeFeed()
                                 onSuccess()
-                            }
-                            .addOnFailureListener { writeErr ->
+                            } catch (writeErr: Exception) {
                                 isAccountCreationInProgress = false
                                 android.util.Log.e("YouSnapViewModel", "Google Sign-In create user doc failed: ${writeErr.message}", writeErr)
                                 onError("Failed to save your Google profile to Firestore: ${writeErr.localizedMessage ?: "Please try again."}")
                             }
+                        }
                     } else {
                         latestMonetizationUserDoc = doc
                         val remoteLink = doc.getString("profileLink").orEmpty()
@@ -7880,19 +9239,31 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 monetizationStatus = resolvedMonetization
                             )
                         }
+                        val cleanLower = resolvedProfile.username.trim().lowercase()
+                        if (cleanLower.isNotBlank() && doc.getString("usernameLower").isNullOrBlank()) {
+                            pendingSyncMap["usernameLower"] = cleanLower
+                        }
 
                         val finishLoginState = {
                             isAccountCreationInProgress = false
                             prefs.edit().remove("pending_logout_signout").apply()
+                            registerResolvedUser(uid, resolvedProfile, doc.getBoolean("isPrivateAccount"))
+                            usersByUid.value = userProfileByUidMap.toMap()
                             _profileState.value = resolvedProfile
                             myFollowersCount.value = resolvedProfile.followersCount
                             myFollowingCount.value = resolvedProfile.followingCount
                             monetizationStatus.value = resolvedMonetization
                             saveProfileToPrefs(resolvedProfile, uid)
                             recordRegisteredGoogleEmail(normalizedEmail)
+                            if (cleanLower.isNotBlank()) {
+                                viewModelScope.launch(Dispatchers.IO) {
+                                    claimUsernameIndex(uid, resolvedProfile.username.trim(), resolvedProfile.email)
+                                }
+                            }
                             loadProfileVisitsFromPrefs()
                             recalculateCreatorStats()
-                            loadFollowingFromFirestore()
+                            reconcileContentWithUsers()
+                            startListeningToFollowing()
                             startListeningToNotifications()
                             startListeningToAccountStatus()
                             registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
@@ -8287,6 +9658,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         put("id", c.id)
                         put("postId", c.postId)
                         put("username", c.username)
+                        put("userUid", c.userUid)
+                        put("displayName", c.displayName)
+                        put("userAvatar", c.userAvatar)
                         put("text", c.text)
                         put("timestamp", c.timestamp)
                     })
@@ -8316,6 +9690,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             id = o.optInt("id", i),
                             postId = o.optString("postId", postKey),
                             username = o.optString("username", "user"),
+                            userUid = o.optString("userUid", ""),
+                            displayName = o.optString("displayName", ""),
+                            userAvatar = o.optString("userAvatar", ""),
                             text = o.optString("text", ""),
                             timestamp = o.optLong("timestamp", 0L)
                         )
@@ -8339,6 +9716,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         put("id", c.id)
                         put("reelId", c.reelId)
                         put("username", c.username)
+                        put("userUid", c.userUid)
+                        put("displayName", c.displayName)
+                        put("userAvatar", c.userAvatar)
                         put("text", c.text)
                         put("timestamp", c.timestamp)
                     })
@@ -8369,6 +9749,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             id = o.optInt("id", i),
                             reelId = o.optInt("reelId", reelId),
                             username = o.optString("username", "user"),
+                            userUid = o.optString("userUid", ""),
+                            displayName = o.optString("displayName", ""),
+                            userAvatar = o.optString("userAvatar", ""),
                             text = o.optString("text", ""),
                             timestamp = o.optLong("timestamp", 0L)
                         )
@@ -8388,7 +9771,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         list.forEach { story ->
             val obj = JSONObject()
             obj.put("storyId", story.storyId)
+            obj.put("userId", story.userId)
+            obj.put("creatorUid", story.creatorUid)
             obj.put("ownerUsername", story.ownerUsername)
+            obj.put("ownerName", story.ownerName)
+            obj.put("ownerAvatar", story.ownerAvatar)
             obj.put("mediaUrl", story.mediaUrl)
             obj.put("mediaType", story.mediaType)
             obj.put("caption", story.caption)
@@ -8415,9 +9802,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val list = mutableListOf<StoryModel>()
             for (i in 0 until array.length()) {
                 val obj = array.getJSONObject(i)
+                val uid = obj.optString("userId", "").ifBlank { obj.optString("creatorUid", "") }
                 list.add(StoryModel(
                     storyId = obj.optString("storyId", ""),
+                    userId = uid,
+                    creatorUid = obj.optString("creatorUid", uid),
                     ownerUsername = obj.optString("ownerUsername", "user"),
+                    ownerName = obj.optString("ownerName", ""),
+                    ownerAvatar = obj.optString("ownerAvatar", ""),
                     mediaUrl = obj.optString("mediaUrl", ""),
                     mediaType = obj.optString("mediaType", "image"),
                     caption = obj.optString("caption", ""),
@@ -8443,7 +9835,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 @Keep
 data class StoryModel(
     val storyId: String = "",
+    val userId: String = "",
+    val creatorUid: String = "",
     val ownerUsername: String = "",
+    val ownerName: String = "",
+    val ownerAvatar: String = "",
     val viewerIds: List<String> = emptyList(),
     val viewsCount: Int = 0,
     val likes: List<String> = emptyList(),

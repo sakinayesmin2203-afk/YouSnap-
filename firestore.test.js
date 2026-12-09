@@ -530,3 +530,55 @@ test("Admin admin_message and broadcast notifications can be read via userId/rec
     })
   );
 });
+
+test("Usernames index enforces case-insensitive ownership and blocks hijacking", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  // Alice can reserve lowercase username matching her UID
+  await assertSucceeds(
+    aliceDb.collection("usernames").doc("ruhul.creator").set({
+      uid: ALICE_UID,
+      username: "Ruhul.Creator",
+      usernameLower: "ruhul.creator",
+      email: "alice@example.com",
+    })
+  );
+
+  // Unauthenticated get allowed for username login lookup, list blocked
+  await assertSucceeds(unauthDb.collection("usernames").doc("ruhul.creator").get());
+  await assertFails(unauthDb.collection("usernames").get());
+
+  // Bob cannot overwrite, update, or delete Alice's reserved username
+  await assertFails(
+    bobDb.collection("usernames").doc("ruhul.creator").set({
+      uid: BOB_UID,
+      username: "ruhul.creator",
+      usernameLower: "ruhul.creator",
+    })
+  );
+  await assertFails(
+    bobDb.collection("usernames").doc("ruhul.creator").delete()
+  );
+
+  // Mismatched usernameLower key is rejected
+  await assertFails(
+    bobDb.collection("usernames").doc("bob_handle").set({
+      uid: BOB_UID,
+      username: "Bob_Handle",
+      usernameLower: "other_handle",
+    })
+  );
+
+  // Alice can update and release her own username mapping
+  await assertSucceeds(
+    aliceDb.collection("usernames").doc("ruhul.creator").update({
+      uid: ALICE_UID,
+      username: "ruhul.creator",
+      usernameLower: "ruhul.creator",
+    })
+  );
+  await assertSucceeds(aliceDb.collection("usernames").doc("ruhul.creator").delete());
+});
+

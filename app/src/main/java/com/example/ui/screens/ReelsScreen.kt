@@ -90,13 +90,14 @@ fun ReelsScreen(
     
     val userPrivacyMap by viewModel.userPrivacyMap.collectAsState()
     val isFollowingMap by viewModel.otherUserIsFollowing.collectAsState()
+    val followedTargetUids by viewModel.followedTargetUids.collectAsState()
 
-    val visibleReels = remember(reels, userPrivacyMap, isFollowingMap, currentUserProfile) {
+    val visibleReels = remember(reels, userPrivacyMap, isFollowingMap, followedTargetUids, currentUserProfile) {
         val filtered = reels.filter { reel ->
             val creator = reel.creatorUsername.lowercase()
             val isOwner = viewModel.isOwnedByCurrentUser(reel.creatorUsername, reel.creatorUid)
             val isPrivate = userPrivacyMap[creator] ?: false
-            val isFollowing = isFollowingMap[creator] ?: false
+            val isFollowing = viewModel.isFollowingUser(reel.creatorUsername, reel.creatorUid)
             !isPrivate || isOwner || isFollowing
         }.distinctBy { if (it.mediaUrl.isNotEmpty()) it.mediaUrl else "${it.creatorUsername}_${it.timestamp}" }
         FeedRankingAlgorithm.rankReels(filtered, System.currentTimeMillis())
@@ -410,10 +411,31 @@ fun ReelViewportItem(
         }
 
         // Bottom and Left Info Overlay (Username, follow button, caption, music label)
+        val usersByUid by viewModel.usersByUid.collectAsState()
+        val followedTargetUids by viewModel.followedTargetUids.collectAsState()
+        val otherUserIsFollowing by viewModel.otherUserIsFollowing.collectAsState()
         val isCurrentUser = viewModel.isOwnedByCurrentUser(reel.creatorUsername, reel.creatorUid)
-        val displayedUsername = if (isCurrentUser) currentUserProfile.username.ifBlank { reel.creatorUsername } else reel.creatorUsername
-        val displayedProfilePic = if (isCurrentUser) currentUserProfile.profilePic.ifBlank { reel.creatorProfilePic } else reel.creatorProfilePic
-        val displayedName = if (isCurrentUser) currentUserProfile.name.ifBlank { reel.creatorUsername } else reel.creatorUsername
+        val liveCreator = remember(usersByUid, reel.creatorUid) {
+            reel.creatorUid.takeIf { it.isNotBlank() }?.let { usersByUid[it] }
+        }
+        val displayedUsername = if (isCurrentUser) {
+            currentUserProfile.username.ifBlank { reel.creatorUsername }
+        } else {
+            liveCreator?.username?.takeIf { it.isNotBlank() } ?: reel.creatorUsername
+        }
+        val displayedProfilePic = if (isCurrentUser) {
+            currentUserProfile.profilePic.ifBlank { reel.creatorProfilePic }
+        } else {
+            liveCreator?.profilePic ?: reel.creatorProfilePic
+        }
+        val displayedName = if (isCurrentUser) {
+            currentUserProfile.name.ifBlank { reel.creatorName.ifBlank { reel.creatorUsername } }
+        } else {
+            liveCreator?.name?.takeIf { it.isNotBlank() } ?: reel.creatorName.ifBlank { displayedUsername }
+        }
+        val isFollowingCreator = remember(reel.isFollowingCreator, followedTargetUids, otherUserIsFollowing, displayedUsername, reel.creatorUid) {
+            reel.isFollowingCreator || viewModel.isFollowingUser(displayedUsername, reel.creatorUid)
+        }
 
         Column(
             modifier = Modifier
@@ -435,7 +457,7 @@ fun ReelViewportItem(
                         if (isCurrentUser) {
                             onNavigateTo?.invoke(Screen.Profile)
                         } else {
-                            onNavigateTo?.invoke(Screen.OtherProfile(reel.creatorUsername, reel.creatorUid))
+                            onNavigateTo?.invoke(Screen.OtherProfile(displayedUsername, reel.creatorUid))
                         }
                     }
                     .padding(4.dp)
@@ -448,7 +470,7 @@ fun ReelViewportItem(
                         .background(Color.White.copy(alpha = 0.2f)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (displayedProfilePic.isNotEmpty() && displayedProfilePic.startsWith("http")) {
+                    if (displayedProfilePic.isNotEmpty() && (displayedProfilePic.startsWith("http") || displayedProfilePic.startsWith("content://"))) {
                         AsyncImage(
                             model = displayedProfilePic,
                             contentDescription = "Profile Photo",
@@ -486,7 +508,7 @@ fun ReelViewportItem(
                             .padding(horizontal = 8.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            text = if (reel.isFollowingCreator) "Following" else "Follow",
+                            text = if (isFollowingCreator) "Following" else "Follow",
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold

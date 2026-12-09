@@ -77,6 +77,7 @@ import com.example.R
 import com.example.data.model.HomePostItem
 import com.example.data.model.ReelEntity
 import com.example.ui.Screen
+import com.example.ui.StoryModel
 import com.example.ui.YouSnapViewModel
 import com.example.ui.components.CommentBottomSheet
 import com.example.ui.components.ReportPostBottomSheet
@@ -109,7 +110,7 @@ fun HomeScreen(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     // State to manage story playback dialog
-    var activeStoryUser by remember { mutableStateOf<String?>(null) }
+    var activeStory by remember { mutableStateOf<StoryModel?>(null) }
 
     // User Story Cards - All active stories from Firestore
     val currentProfile by viewModel.profileState.collectAsState()
@@ -126,23 +127,25 @@ fun HomeScreen(
     val isHomeRefreshing by viewModel.isHomeRefreshing.collectAsState()
     val userPrivacyMap by viewModel.userPrivacyMap.collectAsState()
     val otherUserIsFollowing by viewModel.otherUserIsFollowing.collectAsState()
+    val followedTargetUids by viewModel.followedTargetUids.collectAsState()
+    val currentUid = viewModel.activeUserUid().orEmpty()
 
-    val visiblePersonalPhotos = remember(personalPhotos, userPrivacyMap, otherUserIsFollowing, currentProfile) {
+    val visiblePersonalPhotos = remember(personalPhotos, userPrivacyMap, otherUserIsFollowing, followedTargetUids, currentProfile, currentUid) {
         personalPhotos.filter { photo ->
             val creator = photo.creatorUsername.lowercase()
-            val isOwner = currentProfile.username.equals(creator, ignoreCase = true)
+            val isOwner = viewModel.isOwnedByCurrentUser(photo.creatorUsername, photo.creatorUid)
             val isPrivate = userPrivacyMap[creator] ?: false
-            val isFollowing = otherUserIsFollowing[creator] ?: false
+            val isFollowing = viewModel.isFollowingUser(photo.creatorUsername, photo.creatorUid)
             !isPrivate || isOwner || isFollowing
         }.distinctBy { if (it.imageUrl.isNotEmpty()) it.imageUrl else "${it.id}" }
     }
 
-    val visibleReels = remember(reels, userPrivacyMap, otherUserIsFollowing, currentProfile) {
+    val visibleReels = remember(reels, userPrivacyMap, otherUserIsFollowing, followedTargetUids, currentProfile, currentUid) {
         reels.filter { reel ->
             val creator = reel.creatorUsername.lowercase()
-            val isOwner = currentProfile.username.equals(creator, ignoreCase = true)
+            val isOwner = viewModel.isOwnedByCurrentUser(reel.creatorUsername, reel.creatorUid)
             val isPrivate = userPrivacyMap[creator] ?: false
-            val isFollowing = otherUserIsFollowing[creator] ?: false
+            val isFollowing = viewModel.isFollowingUser(reel.creatorUsername, reel.creatorUid)
             !isPrivate || isOwner || isFollowing
         }.distinctBy { if (it.mediaUrl.isNotEmpty()) it.mediaUrl else "${it.creatorUsername}_${it.timestamp}" }
     }
@@ -178,7 +181,7 @@ fun HomeScreen(
         }
     }
 
-    val isAnyOverlayOpen = activeStoryUser != null ||
+    val isAnyOverlayOpen = activeStory != null ||
         selectedPhotoForViewer != null ||
         activePostForComments != null ||
         selectedReelForComments != null ||
@@ -343,8 +346,12 @@ fun HomeScreen(
                         .testTag("home_feed_list")
                 ) {
                     // Item A: Horizontal Stories Tray (Instagram Style Compact Circle)
-                    val myStory = allStories.find { it.ownerUsername.lowercase() == currentProfile.username.lowercase() }
-                    val otherStories = allStories.filter { it.ownerUsername.lowercase() != currentProfile.username.lowercase() }
+                    val myStory = allStories.find {
+                        viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
+                    }
+                    val otherStories = allStories.filter {
+                        !viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
+                    }
 
                     item {
                         Column(
@@ -365,7 +372,7 @@ fun HomeScreen(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             verticalArrangement = Arrangement.Center,
                                             modifier = Modifier
-                                                .clickable { activeStoryUser = currentProfile.username }
+                                                .clickable { activeStory = myStory }
                                                 .testTag("my_uploaded_story_item")
                                         ) {
                                             Box(
@@ -512,12 +519,18 @@ fun HomeScreen(
                                 }
 
                                 // 2. OTHER STORIES
-                                items(otherStories, key = { it.storyId }) { story ->
-                                    val hasViewed = story.viewerIds.contains(currentProfile.username)
+                                items(
+                                    items = otherStories,
+                                    key = { it.firestoreDocId.ifBlank { "${it.userId.ifBlank { it.ownerUsername }}_${it.storyId}" } }
+                                ) { story ->
+                                    val hasViewed = story.viewerIds.any { viewer ->
+                                        (currentUid.isNotBlank() && viewer == currentUid) ||
+                                            (currentProfile.username.isNotBlank() && viewer.equals(currentProfile.username, ignoreCase = true))
+                                    }
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.Center,
-                                        modifier = Modifier.clickable { activeStoryUser = story.ownerUsername }
+                                        modifier = Modifier.clickable { activeStory = story }
                                     ) {
                                         Box(
                                             modifier = Modifier
@@ -1078,26 +1091,25 @@ fun HomeScreen(
         }
 
         // 5. STORY VIEWER OVERLAY DIALOG
-        activeStoryUser?.let { storyUser ->
-            val orderedStoryUsernames = remember(allStories, currentProfile.username) {
-                val myStoryOwner = allStories.firstOrNull {
-                    it.ownerUsername.equals(currentProfile.username, ignoreCase = true)
-                }?.ownerUsername
-                val others = allStories
-                    .filter { !it.ownerUsername.equals(currentProfile.username, ignoreCase = true) }
-                    .map { it.ownerUsername }
-                    .distinctBy { it.lowercase() }
+        activeStory?.let { clickedStory ->
+            val orderedStories = remember(allStories, currentProfile.username, currentUid) {
+                val myItem = allStories.firstOrNull {
+                    viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
+                }
+                val others = allStories.filterNot {
+                    viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
+                }
                 buildList {
-                    if (!myStoryOwner.isNullOrBlank()) add(myStoryOwner)
+                    if (myItem != null) add(myItem)
                     addAll(others)
                 }
             }
             StoryPlaybackDialog(
-                username = storyUser,
-                orderedStoryUsernames = orderedStoryUsernames,
+                initialStory = clickedStory,
+                orderedStories = orderedStories,
                 viewModel = viewModel,
                 onNavigateTo = onNavigateTo,
-                onDismiss = { activeStoryUser = null }
+                onDismiss = { activeStory = null }
             )
         }
     }
@@ -1677,12 +1689,23 @@ fun InstagramFeedPost(
                         .border(1.dp, Color(0xFFC48B5E), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = reel.creatorUsername.take(2).uppercase(),
-                        color = WarmCreamTextPrimary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp
-                    )
+                    if (reel.creatorProfilePic.isNotBlank() &&
+                        (reel.creatorProfilePic.startsWith("http") || reel.creatorProfilePic.startsWith("content://"))
+                    ) {
+                        AsyncImage(
+                            model = reel.creatorProfilePic,
+                            contentDescription = reel.creatorUsername,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text(
+                            text = reel.creatorUsername.take(2).uppercase().ifBlank { "U" },
+                            color = WarmCreamTextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(10.dp))
@@ -2211,30 +2234,35 @@ fun InstagramFeedPost(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StoryPlaybackDialog(
-    username: String,
-    orderedStoryUsernames: List<String> = emptyList(),
+    initialStory: StoryModel,
+    orderedStories: List<StoryModel> = emptyList(),
     viewModel: YouSnapViewModel,
     onNavigateTo: (Screen) -> Unit,
     onDismiss: () -> Unit
 ) {
-    // Crash-Free Navigation: Check if username is empty or invalid
-    if (username.trim().isEmpty()) {
+    val initialUid = initialStory.userId.ifBlank { initialStory.creatorUid }.trim()
+    val initialDocId = initialStory.firestoreDocId.trim()
+    if (initialStory.ownerUsername.trim().isEmpty() && initialUid.isEmpty() && initialDocId.isEmpty()) {
         LaunchedEffect(Unit) {
             onDismiss()
         }
         return
     }
 
-    val storyQueue = remember(username, orderedStoryUsernames) {
+    val storyQueue = remember(initialStory, orderedStories) {
         buildStoryQueueWithAds(
-            orderedUsernames = orderedStoryUsernames,
-            fallbackUsername = username,
+            orderedStories = orderedStories,
+            fallbackStory = initialStory,
             adInterval = 3
         )
     }
-    val initialQueueIndex = remember(storyQueue, username) {
-        storyQueue.indexOfFirst {
-            it is StoryFeedEntry.UserStory && it.username.equals(username, ignoreCase = true)
+    val initialQueueIndex = remember(storyQueue, initialDocId, initialUid, initialStory.ownerUsername) {
+        storyQueue.indexOfFirst { entry ->
+            entry is StoryFeedEntry.UserStory && (
+                (initialDocId.isNotBlank() && entry.firestoreDocId == initialDocId) ||
+                    (initialUid.isNotBlank() && entry.userId == initialUid) ||
+                    entry.username.equals(initialStory.ownerUsername, ignoreCase = true)
+                )
         }.coerceAtLeast(0)
     }
 
@@ -2247,7 +2275,10 @@ fun StoryPlaybackDialog(
         return
     }
 
-    val activeUsername = (currentEntry as? StoryFeedEntry.UserStory)?.username.orEmpty()
+    val activeStoryEntry = currentEntry as? StoryFeedEntry.UserStory
+    val activeUsername = activeStoryEntry?.username.orEmpty()
+    val activeStoryUid = activeStoryEntry?.userId.orEmpty()
+    val activeStoryDocId = activeStoryEntry?.firestoreDocId.orEmpty()
     val isAdSlide = currentEntry is StoryFeedEntry.Ad
 
     var progress by remember { mutableStateOf(0f) }
@@ -2279,6 +2310,7 @@ fun StoryPlaybackDialog(
 
     val currentProfile by viewModel.profileState.collectAsState()
     val loggedInUsername = currentProfile.username.orEmpty()
+    val currentUid = viewModel.activeUserUid().orEmpty()
 
     fun navigateToNextStory() {
         if (currentQueueIndex < storyQueue.lastIndex) {
@@ -2312,11 +2344,19 @@ fun StoryPlaybackDialog(
     }
 
     // Start listening to real-time updates and record story view only for user story slides
-    LaunchedEffect(currentQueueIndex, activeUsername, isAdSlide) {
+    LaunchedEffect(currentQueueIndex, activeUsername, activeStoryDocId, activeStoryUid, isAdSlide) {
         try {
-            if (!isAdSlide && activeUsername.isNotBlank()) {
-                viewModel.startListeningToStory(activeUsername)
-                viewModel.recordStoryView(activeUsername)
+            if (!isAdSlide && (activeUsername.isNotBlank() || activeStoryDocId.isNotBlank() || activeStoryUid.isNotBlank())) {
+                viewModel.startListeningToStory(
+                    username = activeUsername,
+                    storyDocId = activeStoryDocId,
+                    ownerUid = activeStoryUid
+                )
+                viewModel.recordStoryView(
+                    username = activeUsername,
+                    storyDocId = activeStoryDocId,
+                    ownerUid = activeStoryUid
+                )
             } else {
                 viewModel.stopListeningToStory()
                 viewModel.clearAdCreatorContext()
@@ -2326,7 +2366,7 @@ fun StoryPlaybackDialog(
         }
     }
 
-    DisposableEffect(currentQueueIndex, activeUsername) {
+    DisposableEffect(currentQueueIndex, activeUsername, activeStoryDocId) {
         onDispose {
             try {
                 viewModel.stopListeningToStory()
@@ -2340,18 +2380,40 @@ fun StoryPlaybackDialog(
     // Story data from real-time Firebase Firestore + immediate local allStories fallback
     val storyState by viewModel.currentStoryState.collectAsState()
     val allStoriesList by viewModel.allStories.collectAsState()
-    val resolvedStory = remember(storyState, allStoriesList, activeUsername, isAdSlide) {
-        if (isAdSlide || activeUsername.isBlank()) null
-        else storyState ?: allStoriesList.firstOrNull { it.ownerUsername.equals(activeUsername, ignoreCase = true) }
+    val resolvedStory = remember(storyState, allStoriesList, activeUsername, activeStoryDocId, activeStoryUid, isAdSlide) {
+        if (isAdSlide) {
+            null
+        } else {
+            val stateMatches = storyState?.takeIf { s ->
+                val sUid = s.userId.ifBlank { s.creatorUid }.trim()
+                (activeStoryDocId.isNotBlank() && s.firestoreDocId == activeStoryDocId) ||
+                    (activeStoryUid.isNotBlank() && sUid == activeStoryUid) ||
+                    (activeStoryUid.isBlank() && s.ownerUsername.equals(activeUsername, ignoreCase = true))
+            }
+            stateMatches ?: allStoriesList.firstOrNull { candidate ->
+                val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
+                (activeStoryDocId.isNotBlank() && candidate.firestoreDocId == activeStoryDocId) ||
+                    (activeStoryUid.isNotBlank() && cUid == activeStoryUid) ||
+                    (activeStoryUid.isBlank() && candidate.ownerUsername.equals(activeUsername, ignoreCase = true))
+            }
+        }
     }
-    LaunchedEffect(activeUsername, resolvedStory?.firestoreDocId, isAdSlide) {
-        if (!isAdSlide && activeUsername.isNotBlank()) {
-            viewModel.setAdCreatorContextForStory(activeUsername, resolvedStory)
+    val resolvedDocId = resolvedStory?.firestoreDocId?.ifBlank { activeStoryDocId } ?: activeStoryDocId
+    val resolvedOwnerUsername = resolvedStory?.ownerUsername?.ifBlank { activeUsername } ?: activeUsername
+    val storyOwnerUid = if (!isAdSlide) {
+        activeStoryUid
+            .ifBlank { resolvedStory?.userId?.ifBlank { resolvedStory.creatorUid }.orEmpty() }
+            .ifBlank { viewModel.resolveUidForUsername(resolvedOwnerUsername).orEmpty() }
+    } else ""
+
+    LaunchedEffect(resolvedOwnerUsername, resolvedStory?.firestoreDocId, isAdSlide) {
+        if (!isAdSlide && resolvedOwnerUsername.isNotBlank()) {
+            viewModel.setAdCreatorContextForStory(resolvedOwnerUsername, resolvedStory)
         } else {
             viewModel.clearAdCreatorContext()
         }
     }
-    var hadLoadedActiveStory by remember(currentQueueIndex, activeUsername) { mutableStateOf(false) }
+    var hadLoadedActiveStory by remember(currentQueueIndex, activeStoryDocId, activeStoryUid, activeUsername) { mutableStateOf(false) }
     LaunchedEffect(resolvedStory, isAdSlide) {
         if (!isAdSlide) {
             if (resolvedStory != null) {
@@ -2361,13 +2423,14 @@ fun StoryPlaybackDialog(
             }
         }
     }
-    val storyOwnerUid = if (!isAdSlide && activeUsername.isNotBlank()) viewModel.resolveUserUid(activeUsername) else ""
-    val isOwner = !isAdSlide && viewModel.isOwnedByCurrentUser(activeUsername, storyOwnerUid)
+    val isOwner = !isAdSlide && viewModel.isOwnedByCurrentUser(resolvedOwnerUsername, storyOwnerUid)
 
     val viewsCount = resolvedStory?.viewsCount ?: 0
     val likesList = resolvedStory?.likes ?: emptyList()
     val isLiked = likesList.any {
-        it.equals(loggedInUsername, ignoreCase = true) || (it.equals("me", ignoreCase = true) && loggedInUsername.isEmpty())
+        (currentUid.isNotBlank() && it == currentUid) ||
+            (loggedInUsername.isNotBlank() && it.equals(loggedInUsername, ignoreCase = true)) ||
+            (it.equals("me", ignoreCase = true) && loggedInUsername.isEmpty())
     }
 
     val mediaModel: String? = resolvedStory?.mediaUrl?.takeIf { it.isNotBlank() }
@@ -2734,7 +2797,7 @@ fun StoryPlaybackDialog(
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
                                     onDismiss()
-                                    viewModel.openUserProfile(activeUsername, storyOwnerUid)
+                                    viewModel.openUserProfile(resolvedOwnerUsername, storyOwnerUid)
                                 }
                                 .padding(4.dp)
                         ) {
@@ -2746,17 +2809,33 @@ fun StoryPlaybackDialog(
                                     .border(1.dp, Color.White, CircleShape),
                                 contentAlignment = Alignment.Center
                             ) {
-                                val displayInitials = if (isOwner) "ME" else activeUsername.take(2).uppercase().ifEmpty { "US" }
-                                Text(
-                                    text = displayInitials,
-                                    color = Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                val ownerAvatarUrl = if (isOwner) {
+                                    currentProfile.profilePic.ifBlank { resolvedStory?.ownerAvatar.orEmpty() }
+                                } else {
+                                    resolvedStory?.ownerAvatar.orEmpty()
+                                }
+                                if (ownerAvatarUrl.isNotBlank() &&
+                                    (ownerAvatarUrl.startsWith("http") || ownerAvatarUrl.startsWith("content://"))
+                                ) {
+                                    AsyncImage(
+                                        model = ownerAvatarUrl,
+                                        contentDescription = resolvedOwnerUsername,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    val displayInitials = if (isOwner) "ME" else resolvedOwnerUsername.take(2).uppercase().ifEmpty { "US" }
+                                    Text(
+                                        text = displayInitials,
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (isOwner) "My Story" else activeUsername,
+                                text = if (isOwner) "My Story" else resolvedOwnerUsername,
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 14.sp
@@ -2917,9 +2996,13 @@ fun StoryPlaybackDialog(
                                 IconButton(
                                     onClick = {
                                         try {
-                                            viewModel.toggleStoryLike(activeUsername)
+                                            viewModel.toggleStoryLike(
+                                                username = resolvedOwnerUsername,
+                                                storyDocId = resolvedDocId,
+                                                ownerUid = storyOwnerUid
+                                            )
                                             if (!isLiked) {
-                                                viewModel.triggerStoryLikeNotification(activeUsername)
+                                                viewModel.triggerStoryLikeNotification(resolvedOwnerUsername)
                                             }
                                         } catch (e: Exception) {
                                             android.util.Log.e("StoryPlaybackDialog", "Error toggling like: ${e.message}")
@@ -3014,13 +3097,24 @@ fun StoryPlaybackDialog(
                                                     ),
                                                 contentAlignment = Alignment.Center
                                             ) {
-                                                val initialsSafe = viewer.initials.orEmpty().ifEmpty { "US" }
-                                                Text(
-                                                    text = initialsSafe,
-                                                    color = Color.White,
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 13.sp
-                                                )
+                                                if (viewer.avatar.isNotBlank() &&
+                                                    (viewer.avatar.startsWith("http") || viewer.avatar.startsWith("content://"))
+                                                ) {
+                                                    AsyncImage(
+                                                        model = viewer.avatar,
+                                                        contentDescription = viewer.username,
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                } else {
+                                                    val initialsSafe = viewer.initials.orEmpty().ifEmpty { "US" }
+                                                    Text(
+                                                        text = initialsSafe,
+                                                        color = Color.White,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 13.sp
+                                                    )
+                                                }
                                             }
                                             
                                             Spacer(modifier = Modifier.width(12.dp))
@@ -3078,7 +3172,11 @@ fun StoryPlaybackDialog(
                         Button(
                             onClick = {
                                 showDeleteConfirmDialog = false
-                                viewModel.deleteStory(activeUsername) {
+                                viewModel.deleteStory(
+                                    username = resolvedOwnerUsername,
+                                    storyDocId = resolvedDocId,
+                                    ownerUid = storyOwnerUid
+                                ) {
                                     onDismiss()
                                 }
                             },
@@ -3198,10 +3296,11 @@ fun StoryPlaybackDialog(
                                     onClick = {
                                         showReportDialog = false
                                         viewModel.reportStory(
-                                            storyOwner = activeUsername,
+                                            storyOwner = resolvedOwnerUsername,
                                             reason = selectedReportReason,
                                             details = reportDetails,
-                                            storyDocId = resolvedStory?.firestoreDocId.orEmpty()
+                                            storyDocId = resolvedDocId,
+                                            ownerUid = storyOwnerUid
                                         )
                                         reportDetails = ""
                                     },

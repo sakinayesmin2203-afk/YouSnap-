@@ -19,8 +19,10 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.example.data.model.CommentEntity
 import java.text.SimpleDateFormat
 import java.util.*
@@ -153,12 +155,23 @@ fun CommentBottomSheet(
                                         .background(Color(0xFF3897F0).copy(alpha = 0.12f)),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
-                                        text = comment.username.take(1).uppercase(),
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF3897F0),
-                                        fontSize = 13.sp
-                                    )
+                                    if (comment.userAvatar.isNotBlank() &&
+                                        (comment.userAvatar.startsWith("http") || comment.userAvatar.startsWith("content://"))
+                                    ) {
+                                        AsyncImage(
+                                            model = comment.userAvatar,
+                                            contentDescription = comment.username,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Text(
+                                            text = comment.username.take(1).uppercase().ifBlank { "U" },
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF3897F0),
+                                            fontSize = 13.sp
+                                        )
+                                    }
                                 }
 
                                 Spacer(modifier = Modifier.width(12.dp))

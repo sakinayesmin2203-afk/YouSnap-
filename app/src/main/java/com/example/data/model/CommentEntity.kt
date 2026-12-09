@@ -10,5 +10,8 @@ data class CommentEntity(
     val postId: String = "",
     val username: String = "you_snap_user",
     val text: String = "",
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val userUid: String = "",
+    val displayName: String = "",
+    val userAvatar: String = ""
 )

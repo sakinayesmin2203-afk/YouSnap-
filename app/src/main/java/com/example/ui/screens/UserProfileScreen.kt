@@ -53,21 +53,25 @@ fun UserProfileScreen(
     val context = LocalContext.current
     val cleanUsername = remember(username) { username.trim().removePrefix("@") }
     val allUsers by viewModel.allUsers.collectAsState()
+    val usersByUid by viewModel.usersByUid.collectAsState()
     val followingMap by viewModel.otherUserIsFollowing.collectAsState()
+    val followedTargetUids by viewModel.followedTargetUids.collectAsState()
     val rawPhotos by viewModel.personalPhotosState.collectAsState()
     val rawReels by viewModel.reelsState.collectAsState()
     val currentProfile by viewModel.profileState.collectAsState()
 
     LaunchedEffect(cleanUsername, targetUserUid) {
         viewModel.fetchAllUsers()
-        viewModel.fetchTargetUserProfile(cleanUsername, targetUserUid)
+        viewModel.startListeningToTargetUserProfile(cleanUsername, targetUserUid)
         viewModel.refreshHomeFeed(showIndicator = false)
     }
-
-    val userProfile = remember(allUsers, cleanUsername) {
-        allUsers.firstOrNull { it.username.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) }
+    DisposableEffect(cleanUsername, targetUserUid) {
+        onDispose {
+            viewModel.stopListeningToTargetUserProfile()
+        }
     }
-    val resolvedTargetUid = remember(targetUserUid, cleanUsername, userProfile, rawPhotos, rawReels) {
+
+    val initialUidFromContent = remember(targetUserUid, cleanUsername, rawPhotos, rawReels, usersByUid) {
         targetUserUid.trim().takeIf { it.isNotBlank() }
             ?: rawPhotos.firstOrNull {
                 it.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) && it.creatorUid.isNotBlank()
@@ -75,45 +79,68 @@ fun UserProfileScreen(
             ?: rawReels.firstOrNull {
                 it.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) && it.creatorUid.isNotBlank()
             }?.creatorUid
-            ?: viewModel.resolveUserUid(cleanUsername)
+            ?: viewModel.resolveUidForUsername(cleanUsername).orEmpty()
     }
-    val userPhotos = remember(rawPhotos, cleanUsername, resolvedTargetUid) {
+    val userProfile = remember(usersByUid, allUsers, initialUidFromContent, cleanUsername) {
+        (initialUidFromContent.takeIf { it.isNotBlank() }?.let { uid -> usersByUid[uid] })
+            ?: usersByUid.values.firstOrNull {
+                it.username.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+            }
+            ?: allUsers.firstOrNull {
+                it.username.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+            }
+    }
+    val resolvedTargetUid = remember(initialUidFromContent, userProfile) {
+        initialUidFromContent.takeIf { it.isNotBlank() }
+            ?: userProfile?.username?.let { viewModel.resolveUidForUsername(it) }.orEmpty()
+    }
+    val displayedUsername = userProfile?.username?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() } ?: cleanUsername
+    val userPhotos = remember(rawPhotos, cleanUsername, displayedUsername, resolvedTargetUid) {
         rawPhotos
             .filter { photo ->
                 if (resolvedTargetUid.isNotBlank() && photo.creatorUid.isNotBlank()) {
                     photo.creatorUid == resolvedTargetUid
                 } else {
-                    photo.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+                    val pUname = photo.creatorUsername.trim().removePrefix("@")
+                    pUname.equals(cleanUsername, ignoreCase = true) ||
+                        pUname.equals(displayedUsername, ignoreCase = true)
                 }
             }
             .distinctBy { if (it.imageUrl.isNotEmpty()) it.imageUrl else it.id }
             .sortedByDescending { it.createdAtMillis.takeIf { c -> c > 0L } ?: it.id.toLongOrNull() ?: 0L }
     }
-    val userReels = remember(rawReels, cleanUsername, resolvedTargetUid) {
+    val userReels = remember(rawReels, cleanUsername, displayedUsername, resolvedTargetUid) {
         rawReels
             .filter { reel ->
                 if (resolvedTargetUid.isNotBlank() && reel.creatorUid.isNotBlank()) {
                     reel.creatorUid == resolvedTargetUid
                 } else {
-                    reel.creatorUsername.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true)
+                    val rUname = reel.creatorUsername.trim().removePrefix("@")
+                    rUname.equals(cleanUsername, ignoreCase = true) ||
+                        rUname.equals(displayedUsername, ignoreCase = true)
                 }
             }
             .distinctBy { if (it.mediaUrl.isNotEmpty()) it.mediaUrl else "${it.id}_${it.timestamp}" }
             .sortedByDescending { it.createdAtMillis.takeIf { c -> c > 0L } ?: it.timestamp }
     }
 
-    val isFollowing = followingMap.entries
-        .firstOrNull { it.key.trim().removePrefix("@").equals(cleanUsername, ignoreCase = true) }?.value ?: false
+    val isFollowing = remember(followingMap, followedTargetUids, displayedUsername, cleanUsername, resolvedTargetUid) {
+        viewModel.isFollowingUser(displayedUsername.ifBlank { cleanUsername }, resolvedTargetUid)
+    }
 
     val displayName = userProfile?.name?.takeIf { it.isNotBlank() }
         ?: userPhotos.firstOrNull()?.creatorName?.takeIf { it.isNotBlank() }
         ?: userReels.firstOrNull()?.creatorName?.takeIf { it.isNotBlank() }
-        ?: cleanUsername
-    val profilePic = com.example.ui.utils.ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
-        photoURL = userProfile?.profilePic,
-        profilePic = userPhotos.firstOrNull()?.creatorAvatar,
-        avatar = userReels.firstOrNull()?.creatorProfilePic
-    )
+        ?: displayedUsername
+    val profilePic = if (userProfile != null) {
+        com.example.ui.utils.ProfilePhotoUtils.normalizeRemotePhotoUrl(userProfile.profilePic)
+    } else {
+        com.example.ui.utils.ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+            photoURL = null,
+            profilePic = userPhotos.firstOrNull()?.creatorAvatar,
+            avatar = userReels.firstOrNull()?.creatorProfilePic
+        )
+    }
     val categoryLabel = userProfile?.category?.takeIf { it.isNotBlank() } ?: "Digital Creator"
     val bioText = userProfile?.bio.orEmpty()
     val followersCount = userProfile?.followersCount ?: 0
@@ -135,7 +162,7 @@ fun UserProfileScreen(
             CenterAlignedTopAppBar(
                 title = {
                     Text(
-                        text = "@$cleanUsername",
+                        text = "@$displayedUsername",
                         fontWeight = FontWeight.Black,
                         fontSize = 18.sp
                     )
@@ -196,7 +223,7 @@ fun UserProfileScreen(
                                 },
                                 onClick = {
                                     showMoreMenu = false
-                                    val profileUrl = viewModel.getProfileShareUrl(cleanUsername, targetUid)
+                                    val profileUrl = viewModel.getProfileShareUrl(displayedUsername, targetUid)
                                     com.example.ui.utils.DeepLinkHelper.shareLinkSheet(
                                         context = context,
                                         subject = "YouSnap Profile",
@@ -223,6 +250,7 @@ fun UserProfileScreen(
             onRefresh = {
                 isRefreshing = true
                 viewModel.fetchAllUsers()
+                viewModel.startListeningToTargetUserProfile(displayedUsername, targetUid)
                 viewModel.refreshHomeFeed { isRefreshing = false }
             },
             modifier = Modifier.padding(innerPadding)
@@ -331,7 +359,7 @@ fun UserProfileScreen(
 
                     // Single Follow / Following Button (replaces Edit Profile & Creator Tools)
                     Button(
-                        onClick = { viewModel.toggleFollowUser(targetUsername = cleanUsername, targetUid = targetUid) },
+                        onClick = { viewModel.toggleFollowUser(targetUsername = displayedUsername, targetUid = targetUid) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (isFollowing) {
                                 MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
@@ -414,7 +442,7 @@ fun UserProfileScreen(
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Photos shared by @$cleanUsername will show up here.",
+                                        text = "Photos shared by @$displayedUsername will show up here.",
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                         textAlign = TextAlign.Center
@@ -501,7 +529,7 @@ fun UserProfileScreen(
                                     )
                                     Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Reels shared by @$cleanUsername will show up here.",
+                                        text = "Reels shared by @$displayedUsername will show up here.",
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                                         textAlign = TextAlign.Center
@@ -685,11 +713,11 @@ fun UserProfileScreen(
         // Report Profile Bottom Sheet
         if (showReportSheet) {
             ReportPostBottomSheet(
-                postUsername = cleanUsername,
+                postUsername = displayedUsername,
                 title = "Report Profile",
-                subtitle = "Help us understand the issue with @$cleanUsername's profile. Your report is anonymous and confidential.",
+                subtitle = "Help us understand the issue with @$displayedUsername's profile. Your report is anonymous and confidential.",
                 onReportSubmit = { reason, details ->
-                    viewModel.reportAccount(username = cleanUsername, reason = reason, details = details)
+                    viewModel.reportAccount(username = displayedUsername, reason = reason, details = details)
                     showReportSheet = false
                 },
                 onDismissRequest = { showReportSheet = false }

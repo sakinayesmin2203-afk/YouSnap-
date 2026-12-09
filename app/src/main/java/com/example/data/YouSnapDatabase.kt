@@ -16,7 +16,7 @@ import kotlinx.coroutines.launch
 
 @Database(
     entities = [ProfileEntity::class, SettingsEntity::class, ReelEntity::class, CommentEntity::class],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class YouSnapDatabase : RoomDatabase() {

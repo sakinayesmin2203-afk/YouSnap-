@@ -138,6 +138,30 @@ service cloud.firestore {
       }
     }
 
+    // --- USERNAMES INDEX (Case-insensitive unique username reservation & pre-login lookup) ---
+    match /usernames/{usernameKey} {
+      allow get: if true;
+      allow list: if isSignedIn();
+      allow create: if isAdmin() || (
+        isSignedIn()
+        && usernameKey is string
+        && usernameKey.size() >= 1
+        && usernameKey.size() <= 64
+        && usernameKey == incoming().get('usernameLower', '')
+        && incoming().get('uid', '') == request.auth.uid
+      );
+      allow update: if isAdmin() || (
+        isSignedIn()
+        && existing().get('uid', '') == request.auth.uid
+        && incoming().get('uid', '') == request.auth.uid
+        && usernameKey == incoming().get('usernameLower', '')
+      );
+      allow delete: if isAdmin() || (
+        isSignedIn()
+        && existing().get('uid', '') == request.auth.uid
+      );
+    }
+
     // --- 2. POSTS, REELS & STORIES (Anti-Self-Viral & Safe Like/View Protection) ---
     match /posts/{postId} {
       allow read: if isSignedIn();

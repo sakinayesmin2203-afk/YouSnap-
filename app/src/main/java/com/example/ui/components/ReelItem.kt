@@ -167,12 +167,23 @@ fun ReelItem(
                                 .background(Color.DarkGray),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = reel.creatorUsername.take(1).uppercase(),
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 16.sp
-                            )
+                            if (reel.creatorProfilePic.isNotBlank() &&
+                                (reel.creatorProfilePic.startsWith("http") || reel.creatorProfilePic.startsWith("content://"))
+                            ) {
+                                AsyncImage(
+                                    model = reel.creatorProfilePic,
+                                    contentDescription = reel.creatorUsername,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Text(
+                                    text = reel.creatorUsername.take(1).uppercase().ifBlank { "U" },
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
+                            }
                         }
                     }
 

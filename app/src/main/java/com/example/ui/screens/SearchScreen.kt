@@ -173,7 +173,10 @@ fun SearchScreen(
                                 Card(
                                     modifier = Modifier
                                         .padding(4.dp)
-                                        .clickable { viewModel.openUserProfile(user.username) },
+                                        .clickable {
+                                            val uid = viewModel.resolveUidForUsername(user.username).orEmpty()
+                                            viewModel.openUserProfile(user.username, uid)
+                                        },
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Column(modifier = Modifier.padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {

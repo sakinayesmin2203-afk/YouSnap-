@@ -136,11 +136,11 @@ fun NotificationsScreen(
                                 if (isAdminOrBroadcast || notif.username.isBlank()) {
                                     selectedAnnouncement = notif
                                 } else {
-                                    viewModel.openUserProfile(notif.username)
+                                    viewModel.openUserProfile(notif.username, notif.senderUid)
                                 }
                             },
                             onFollowBack = {
-                                viewModel.followBackUser(notif.id, notif.username)
+                                viewModel.followBackUser(notif.id, notif.username, notif.senderUid)
                             },
                             onDismiss = {
                                 viewModel.removeNotification(notif.id)

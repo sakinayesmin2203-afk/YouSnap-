@@ -97,7 +97,11 @@ import kotlin.math.abs
  * either a user story or a full-screen Story Native Video Ad.
  */
 sealed class StoryFeedEntry {
-    data class UserStory(val username: String) : StoryFeedEntry()
+    data class UserStory(
+        val username: String,
+        val userId: String = "",
+        val firestoreDocId: String = ""
+    ) : StoryFeedEntry()
     data class Ad(
         val adSlotId: Int,
         val adUnitId: String = ADMOB_NATIVE_AD_UNIT_ID
@@ -134,7 +138,60 @@ fun buildStoryQueueWithAds(
     var adSlotCounter = 1
 
     cleanList.forEach { user ->
-        queue.add(StoryFeedEntry.UserStory(user))
+        queue.add(StoryFeedEntry.UserStory(username = user))
+        storyCounter++
+        if (storyCounter >= adInterval) {
+            queue.add(StoryFeedEntry.Ad(adSlotId = adSlotCounter++))
+            storyCounter = 0
+        }
+    }
+    return queue
+}
+
+/**
+ * Builds the Story Viewer playback queue keyed strictly per unique story owner (userId / firestoreDocId).
+ */
+fun buildStoryQueueWithAds(
+    orderedStories: List<com.example.ui.StoryModel>,
+    fallbackStory: com.example.ui.StoryModel?,
+    adInterval: Int = 3
+): List<StoryFeedEntry> {
+    fun storyUniqueKey(story: com.example.ui.StoryModel): String {
+        val uid = story.userId.ifBlank { story.creatorUid }.trim()
+        return when {
+            uid.isNotBlank() -> "uid:$uid"
+            story.firestoreDocId.isNotBlank() -> "doc:${story.firestoreDocId.trim()}"
+            else -> "uname:${story.ownerUsername.trim().lowercase()}"
+        }
+    }
+
+    val cleanStories = orderedStories
+        .filter { it.ownerUsername.isNotBlank() || it.userId.isNotBlank() || it.firestoreDocId.isNotBlank() }
+        .distinctBy { storyUniqueKey(it) }
+        .toMutableList()
+
+    if (fallbackStory != null) {
+        val fallbackKey = storyUniqueKey(fallbackStory)
+        if (cleanStories.none { storyUniqueKey(it) == fallbackKey }) {
+            cleanStories.add(0, fallbackStory)
+        }
+    }
+
+    if (cleanStories.isEmpty()) return emptyList()
+
+    val queue = mutableListOf<StoryFeedEntry>()
+    var storyCounter = 0
+    var adSlotCounter = 1
+
+    cleanStories.forEach { story ->
+        val uid = story.userId.ifBlank { story.creatorUid }.trim()
+        queue.add(
+            StoryFeedEntry.UserStory(
+                username = story.ownerUsername.trim().ifBlank { "user" },
+                userId = uid,
+                firestoreDocId = story.firestoreDocId.trim()
+            )
+        )
         storyCounter++
         if (storyCounter >= adInterval) {
             queue.add(StoryFeedEntry.Ad(adSlotId = adSlotCounter++))
