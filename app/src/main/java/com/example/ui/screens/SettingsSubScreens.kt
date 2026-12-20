@@ -599,7 +599,10 @@ fun PrivacySecurityScreen(
 
             if (showPinDialog) {
                 AlertDialog(
-                    onDismissRequest = { showPinDialog = false },
+                    onDismissRequest = {
+                        showPinDialog = false
+                        newPin = ""
+                    },
                     title = { Text(if (profile.isPinEnabled) "Update Security PIN" else "Set Security PIN") },
                     text = {
                         Column {
@@ -629,7 +632,10 @@ fun PrivacySecurityScreen(
                         ) { Text("Save") }
                     },
                     dismissButton = {
-                        TextButton(onClick = { showPinDialog = false }) { Text("Cancel") }
+                        TextButton(onClick = {
+                            showPinDialog = false
+                            newPin = ""
+                        }) { Text("Cancel") }
                     }
                 )
             }

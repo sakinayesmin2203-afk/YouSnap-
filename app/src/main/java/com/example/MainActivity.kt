@@ -220,16 +220,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(pendingOpenNotifications, isAuthenticatedScreen, isAccountLocked) {
-                if (pendingOpenNotifications && isAuthenticatedScreen && !isAccountLocked) {
+            val isPinLockVisible = currentScreen is Screen.PinLock
+
+            LaunchedEffect(pendingOpenNotifications, isAuthenticatedScreen, isAccountLocked, isPinLockVisible) {
+                if (pendingOpenNotifications && isAuthenticatedScreen && !isAccountLocked && !isPinLockVisible) {
                     pendingOpenNotifications = false
                     viewModel.navigateTo(Screen.Notifications)
                 }
             }
 
-            LaunchedEffect(pendingDeepLink, isAuthenticatedScreen, isAccountLocked) {
+            LaunchedEffect(pendingDeepLink, isAuthenticatedScreen, isAccountLocked, isPinLockVisible) {
                 val deepLink = pendingDeepLink
-                if (deepLink != null && isAuthenticatedScreen && !isAccountLocked) {
+                if (deepLink != null && isAuthenticatedScreen && !isAccountLocked && !isPinLockVisible) {
                     pendingDeepLink = null
                     viewModel.handleIncomingDeepLink(deepLink)
                 }
@@ -316,7 +318,7 @@ class MainActivity : ComponentActivity() {
 
                             is Screen.Login -> com.example.ui.screens.LoginScreen(
                                 viewModel = viewModel,
-                                onLoginSuccess = { viewModel.clearAndNavigateTo(Screen.Home) }
+                                onLoginSuccess = { viewModel.navigateAfterAuthentication() }
                             )
 
                             is Screen.ForgotPassword -> ForgotPasswordScreen(
@@ -493,7 +495,7 @@ class MainActivity : ComponentActivity() {
 
                             is Screen.PinLock -> PinLockScreen(
                                 viewModel = viewModel,
-                                onUnlockSuccess = { viewModel.clearAndNavigateTo(Screen.Home) }
+                                onUnlockSuccess = { viewModel.unlockPinAndContinue() }
                             )
                         }
                     }

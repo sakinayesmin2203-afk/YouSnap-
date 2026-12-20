@@ -220,7 +220,7 @@ fun HomeScreen(
             "reel_${reel.id}_${reel.timestamp}_${reel.mediaUrl.hashCode()}" == activeKey
         }
         if (activeReel != null) {
-            viewModel.logReelAdViewOnce(activeReel)
+            viewModel.recordReelViewOnce(activeReel.id)
         }
     }
 
@@ -346,10 +346,13 @@ fun HomeScreen(
                         .testTag("home_feed_list")
                 ) {
                     // Item A: Horizontal Stories Tray (Instagram Style Compact Circle)
-                    val myStory = allStories.find {
+                    val activeStoriesList = allStories.filterNot {
+                        com.example.ui.utils.FeedRankingAlgorithm.isStoryExpired(it)
+                    }
+                    val myStory = activeStoriesList.find {
                         viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
                     }
-                    val otherStories = allStories.filter {
+                    val otherStories = activeStoriesList.filter {
                         !viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
                     }
 
@@ -624,7 +627,7 @@ fun HomeScreen(
                 selectedHomePost?.let { profilePost ->
                     item(key = "profile_opened_post_${profilePost.id}") {
                         LaunchedEffect(profilePost.firestoreDocId, profilePost.id) {
-                            viewModel.logPhotoAdViewOnce(profilePost)
+                            viewModel.recordPhotoViewOnce(profilePost)
                             viewModel.loadCommentsForHomePost(profilePost.id, profilePost.firestoreDocId)
                         }
                         val cleanProfilePostId = profilePost.id.removePrefix("photo_")
@@ -795,7 +798,7 @@ fun HomeScreen(
                             is HomeFeedEntry.Photo -> {
                                 val photo = entry.photo
                                 LaunchedEffect(photo.firestoreDocId, photo.id) {
-                                    viewModel.logPhotoAdViewOnce(photo)
+                                    viewModel.recordPhotoViewOnce(photo)
                                 }
                                 val postId = "photo_${photo.id}"
                                 val isLiked = homePostLikedState[postId] ?: homePostLikedState[photo.id] ?: photo.initialIsLiked
@@ -1039,7 +1042,7 @@ fun HomeScreen(
                     )
                 },
                 onPhotoViewed = { viewedPhoto ->
-                    viewModel.logPhotoAdViewOnce(viewedPhoto)
+                    viewModel.recordPhotoViewOnce(viewedPhoto)
                 }
             )
         }
@@ -1093,10 +1096,13 @@ fun HomeScreen(
         // 5. STORY VIEWER OVERLAY DIALOG
         activeStory?.let { clickedStory ->
             val orderedStories = remember(allStories, currentProfile.username, currentUid) {
-                val myItem = allStories.firstOrNull {
+                val activeOnly = allStories.filterNot {
+                    com.example.ui.utils.FeedRankingAlgorithm.isStoryExpired(it)
+                }
+                val myItem = activeOnly.firstOrNull {
                     viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
                 }
-                val others = allStories.filterNot {
+                val others = activeOnly.filterNot {
                     viewModel.isOwnedByCurrentUser(it.ownerUsername, it.userId.ifBlank { it.creatorUid })
                 }
                 buildList {
@@ -2386,15 +2392,19 @@ fun StoryPlaybackDialog(
         } else {
             val stateMatches = storyState?.takeIf { s ->
                 val sUid = s.userId.ifBlank { s.creatorUid }.trim()
-                (activeStoryDocId.isNotBlank() && s.firestoreDocId == activeStoryDocId) ||
-                    (activeStoryUid.isNotBlank() && sUid == activeStoryUid) ||
-                    (activeStoryUid.isBlank() && s.ownerUsername.equals(activeUsername, ignoreCase = true))
+                !com.example.ui.utils.FeedRankingAlgorithm.isStoryExpired(s) && (
+                    (activeStoryDocId.isNotBlank() && s.firestoreDocId == activeStoryDocId) ||
+                        (activeStoryUid.isNotBlank() && sUid == activeStoryUid) ||
+                        (activeStoryUid.isBlank() && s.ownerUsername.equals(activeUsername, ignoreCase = true))
+                    )
             }
             stateMatches ?: allStoriesList.firstOrNull { candidate ->
                 val cUid = candidate.userId.ifBlank { candidate.creatorUid }.trim()
-                (activeStoryDocId.isNotBlank() && candidate.firestoreDocId == activeStoryDocId) ||
-                    (activeStoryUid.isNotBlank() && cUid == activeStoryUid) ||
-                    (activeStoryUid.isBlank() && candidate.ownerUsername.equals(activeUsername, ignoreCase = true))
+                !com.example.ui.utils.FeedRankingAlgorithm.isStoryExpired(candidate) && (
+                    (activeStoryDocId.isNotBlank() && candidate.firestoreDocId == activeStoryDocId) ||
+                        (activeStoryUid.isNotBlank() && cUid == activeStoryUid) ||
+                        (activeStoryUid.isBlank() && candidate.ownerUsername.equals(activeUsername, ignoreCase = true))
+                    )
             }
         }
     }

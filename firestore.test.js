@@ -195,6 +195,7 @@ test("Regular user cannot update viral fields, while admin can boost and users c
   await assertSucceeds(
     bobDb.collection("reels").doc("reel_1").update({
       viewsCount: 1,
+      viewedBy: [BOB_UID],
       likesCount: 1,
       commentsCount: 1,
       sharesCount: 1,
@@ -203,9 +204,32 @@ test("Regular user cannot update viral fields, while admin can boost and users c
   );
 
   await assertSucceeds(
-    bobDb.collection("stories").doc("alice").update({
-      viewerIds: ["bob"],
+    bobDb.collection("posts").doc("post_1").update({
       viewsCount: 1,
+      viewedBy: [BOB_UID],
+    })
+  );
+
+  await assertSucceeds(
+    bobDb.collection("stories").doc("alice").update({
+      viewerIds: [BOB_UID],
+      viewsCount: 1,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("stories").doc("alice_expiring").set({
+      storyId: "3099",
+      userId: ALICE_UID,
+      creatorUid: ALICE_UID,
+      username: "alice",
+      ownerUsername: "alice",
+      viewerIds: [],
+      viewsCount: 0,
+      likes: [],
+      timestamp: 3099,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      expiresAtMillis: Date.now() + 24 * 60 * 60 * 1000,
     })
   );
 

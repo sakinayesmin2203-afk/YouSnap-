@@ -186,7 +186,7 @@ service cloud.firestore {
         isSignedIn()
         && isValidId(postId)
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'likes', 'likesCount', 'likeCount', 'likedBy', 'commentsCount', 'sharesCount', 'views', 'viewsCount', 'viewCount'
+          'likes', 'likesCount', 'likeCount', 'likedBy', 'commentsCount', 'sharesCount', 'views', 'viewsCount', 'viewCount', 'viewedBy', 'viewerIds'
         ])
       );
       allow delete: if isOwner(existing()) || isAdmin();
@@ -215,7 +215,7 @@ service cloud.firestore {
         isSignedIn()
         && isValidId(reelId)
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'likes', 'likesCount', 'likeCount', 'likedBy', 'commentsCount', 'sharesCount', 'views', 'viewsCount', 'viewCount'
+          'likes', 'likesCount', 'likeCount', 'likedBy', 'commentsCount', 'sharesCount', 'views', 'viewsCount', 'viewCount', 'viewedBy', 'viewerIds'
         ])
       );
       allow delete: if isOwner(existing()) || isAdmin();
@@ -270,7 +270,7 @@ service cloud.firestore {
         isSignedIn()
         && isValidId(docId)
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'likes', 'likesCount', 'likeCount', 'likedBy', 'commentsCount', 'sharesCount', 'views', 'viewsCount', 'viewCount'
+          'likes', 'likesCount', 'likeCount', 'likedBy', 'commentsCount', 'sharesCount', 'views', 'viewsCount', 'viewCount', 'viewedBy', 'viewerIds'
         ])
       );
       allow delete: if isAdmin() || isOwner(existing());

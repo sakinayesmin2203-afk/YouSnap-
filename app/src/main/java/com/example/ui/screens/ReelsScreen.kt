@@ -135,18 +135,16 @@ fun ReelsScreen(
         }
     }
 
-    // Automatically log viewed reels into Watch History & increment view count ONCE per unique view
+    // Automatically log viewed reels into Watch History & increment view count ONCE per unique non-owner view
     val viewedReelIds = remember { mutableSetOf<Int>() }
     val currentPage by remember { derivedStateOf { pagerState.currentPage } }
-    LaunchedEffect(currentPage) {
-        if (feedItems.isNotEmpty() && currentPage in feedItems.indices) {
-            val currentItem = feedItems[currentPage]
-            if (currentItem is ReelsFeedItem.Video) {
-                val reel = currentItem.reel
-                viewModel.addToWatchHistory(reel)
-                if (viewedReelIds.add(reel.id)) {
-                    viewModel.recordReelViewOnce(reel.id)
-                }
+    val currentFeedItem = feedItems.getOrNull(currentPage)
+    LaunchedEffect(currentPage, currentFeedItem) {
+        if (currentFeedItem is ReelsFeedItem.Video) {
+            val reel = currentFeedItem.reel
+            viewModel.addToWatchHistory(reel)
+            if (viewedReelIds.add(reel.id)) {
+                viewModel.recordReelViewOnce(reel.id)
             }
         }
     }

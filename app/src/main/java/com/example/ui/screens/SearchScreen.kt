@@ -215,6 +215,12 @@ fun SearchScreen(
                     activePreviewReel = it
                 }
             }
+            LaunchedEffect(activePreviewReel.id) {
+                viewModel.recordReelViewOnce(activePreviewReel.id)
+            }
+            LaunchedEffect(activePreviewReel.id) {
+                viewModel.recordReelViewOnce(activePreviewReel.id)
+            }
 
             Dialog(
                 onDismissRequest = { selectedReelForPreview = null },

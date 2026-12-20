@@ -704,7 +704,7 @@ fun UserProfileScreen(
                     },
                     onPhotoViewed = { viewedPhoto ->
                         viewModel.setAdCreatorContextForPhoto(viewedPhoto)
-                        viewModel.logPhotoAdViewOnce(viewedPhoto)
+                        viewModel.recordPhotoViewOnce(viewedPhoto)
                     }
                 )
             }

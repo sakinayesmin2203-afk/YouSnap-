@@ -140,4 +140,52 @@ class FeedRankingAlgorithmTest {
         val ranked = FeedRankingAlgorithm.rankStories(listOf(normalStory, viralStory), nowMs)
         assertEquals("bob", ranked.first().ownerUsername)
     }
+
+    @Test
+    fun `stories expire exactly 24 hours after upload and are excluded by filterActiveStories`() {
+        val nowMs = 1_800_000_000_000L
+        val ttl = FeedRankingAlgorithm.STORY_TTL_MS
+        assertEquals(24L * 60L * 60L * 1000L, ttl)
+
+        val activeWithExplicitExpiry = StoryModel(
+            storyId = "active1",
+            ownerUsername = "alice",
+            timestamp = nowMs - 1_000L,
+            createdAtMillis = nowMs - 1_000L,
+            expiresAtMillis = nowMs + ttl - 1_000L
+        )
+        val exactBoundaryExpired = StoryModel(
+            storyId = "expired_boundary",
+            ownerUsername = "bob",
+            timestamp = nowMs - ttl,
+            createdAtMillis = nowMs - ttl,
+            expiresAtMillis = nowMs
+        )
+        val legacyExpiredByTimestampOnly = StoryModel(
+            storyId = "expired_legacy",
+            ownerUsername = "carol",
+            timestamp = nowMs - ttl - 60_000L,
+            createdAtMillis = 0L,
+            expiresAtMillis = 0L
+        )
+
+        assertFalse(FeedRankingAlgorithm.isStoryExpired(activeWithExplicitExpiry, nowMs))
+        assertTrue(FeedRankingAlgorithm.isStoryExpired(exactBoundaryExpired, nowMs))
+        assertTrue(FeedRankingAlgorithm.isStoryExpired(legacyExpiredByTimestampOnly, nowMs))
+
+        val filtered = FeedRankingAlgorithm.filterActiveStories(
+            listOf(activeWithExplicitExpiry, exactBoundaryExpired, legacyExpiredByTimestampOnly),
+            nowMs
+        )
+        assertEquals(1, filtered.size)
+        assertEquals("active1", filtered.first().storyId)
+
+        val nextExpiry = FeedRankingAlgorithm.findEarliestFutureExpiryMs(
+            photos = emptyList(),
+            reels = emptyList(),
+            stories = listOf(activeWithExplicitExpiry, exactBoundaryExpired),
+            nowMs = nowMs
+        )
+        assertEquals(nowMs + ttl - 1_000L, nextExpiry)
+    }
 }

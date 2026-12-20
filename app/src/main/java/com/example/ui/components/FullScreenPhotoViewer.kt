@@ -87,6 +87,7 @@ data class FullScreenPhotoData(
     val firestoreDocId: String? = null,
     val shareLink: String = "",
     val sharesCount: Int = 0,
+    val viewsCount: Int = 0,
     val isViral: Boolean = false,
     val viralDurationDays: Int = 0,
     val viralDurationHours: Int = 0,

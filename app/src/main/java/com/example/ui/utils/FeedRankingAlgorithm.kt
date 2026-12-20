@@ -18,6 +18,7 @@ data class ViralMetadata(
 
 object FeedRankingAlgorithm {
 
+    const val STORY_TTL_MS: Long = 24L * 60L * 60L * 1000L
     private const val VIRAL_PRIORITY_BOOST = 1_000_000_000_000.0
     private val ISO_DATE_TIME_REGEX = Regex(
         """^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?$"""
@@ -64,6 +65,49 @@ object FeedRankingAlgorithm {
         val ts = doc.getLong("timestamp") ?: doc.getString("id")?.toLongOrNull() ?: 0L
         return if (ts > 0L) ts else fallbackTimestamp
     }
+
+    fun extractStoryExpiryMillis(doc: DocumentSnapshot, createdAtMs: Long = 0L): Long {
+        val expiresAtTs = try {
+            doc.getTimestamp("expiresAt")?.toDate()?.time
+        } catch (_: Throwable) {
+            null
+        }
+        if (expiresAtTs != null && expiresAtTs > 0L) return expiresAtTs
+
+        val expiresAtRaw = doc.get("expiresAt")
+        when (expiresAtRaw) {
+            is Number -> {
+                val rawVal = expiresAtRaw.toLong()
+                val normalized = if (rawVal in 1_000_000_000L..9_999_999_999L) rawVal * 1000L else rawVal
+                if (normalized > 0L) return normalized
+            }
+            is String -> {
+                parseIsoDateTimeToMillis(expiresAtRaw)?.let { if (it > 0L) return it }
+            }
+        }
+
+        val expiresAtMillisField = (doc.get("expiresAtMillis") as? Number)?.toLong() ?: 0L
+        if (expiresAtMillisField > 0L) return expiresAtMillisField
+
+        val effectiveCreated = if (createdAtMs > 0L) createdAtMs else extractCreatedAtMillis(doc, 0L)
+        return if (effectiveCreated > 0L) effectiveCreated + STORY_TTL_MS else 0L
+    }
+
+    fun resolveStoryExpiryMillis(story: StoryModel): Long {
+        if (story.expiresAtMillis > 0L) return story.expiresAtMillis
+        val createdMs = story.createdAtMillis.takeIf { it > 0L } ?: story.timestamp
+        return if (createdMs > 0L) createdMs + STORY_TTL_MS else 0L
+    }
+
+    fun isStoryExpired(story: StoryModel, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val expiresAtMs = resolveStoryExpiryMillis(story)
+        return expiresAtMs > 0L && nowMs >= expiresAtMs
+    }
+
+    fun filterActiveStories(
+        stories: List<StoryModel>,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<StoryModel> = stories.filterNot { isStoryExpired(it, nowMs) }
 
     fun formatMillisAsIsoUtc(epochMs: Long): String {
         val cal = GregorianCalendar(TimeZone.getTimeZone("UTC"), Locale.US).apply {
@@ -256,17 +300,24 @@ object FeedRankingAlgorithm {
     ): Long? {
         var earliest: Long? = null
 
-        fun consider(isViral: Boolean, viralExpiresAt: String?) {
-            if (!isViral) return
-            val expMs = parseIsoDateTimeToMillis(viralExpiresAt) ?: return
+        fun considerTimestamp(expMs: Long) {
             if (expMs > nowMs && (earliest == null || expMs < earliest!!)) {
                 earliest = expMs
             }
         }
 
+        fun consider(isViral: Boolean, viralExpiresAt: String?) {
+            if (!isViral) return
+            val expMs = parseIsoDateTimeToMillis(viralExpiresAt) ?: return
+            considerTimestamp(expMs)
+        }
+
         photos.forEach { consider(it.isViral, it.viralExpiresAt) }
         reels.forEach { consider(it.isViral, it.viralExpiresAt) }
-        stories.forEach { consider(it.isViral, it.viralExpiresAt) }
+        stories.forEach { story ->
+            consider(story.isViral, story.viralExpiresAt)
+            considerTimestamp(resolveStoryExpiryMillis(story))
+        }
 
         return earliest
     }
