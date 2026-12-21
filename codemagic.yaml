@@ -11,7 +11,8 @@ workflows:
         - supabase_secrets
       vars:
         PACKAGE_NAME: "Com.yousnap.app"
-      java: 17
+        GRADLE_OPTS: "-Xmx4g -XX:MaxMetaspaceSize=1g"
+      java: 21
     triggering:
       events:
         - push
@@ -32,8 +33,9 @@ workflows:
             echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
           fi
 
-          # Accept Android SDK licenses
+          # Accept Android SDK licenses and ensure compileSdk 36.1 + build-tools are present
           yes | sdkmanager --licenses 2>/dev/null || true
+          sdkmanager "platforms;android-36.1" "build-tools;36.0.0" 2>/dev/null || true
 
           # Ensure .env exists with SUPABASE_API_KEY from Codemagic Environment Variables
           if [ -n "$SUPABASE_API_KEY" ]; then
@@ -45,7 +47,6 @@ workflows:
           fi
 
           # Ensure debug.keystore is decoded consistently from debug.keystore.base64 (macOS + Linux safe)
-          # Never leave a 0-byte file or regenerate a random keystore if debug.keystore.base64 exists
           if [ -f debug.keystore ] && [ ! -s debug.keystore ]; then
             rm -f debug.keystore
           fi
@@ -76,8 +77,8 @@ workflows:
               echo "KEYSTORE_PATH=$TARGET_KEYSTORE" >> "$CM_ENV"
               export KEYSTORE_PATH="$TARGET_KEYSTORE"
             fi
-          elif [ -z "$KEYSTORE_PATH" ] && [ -f "my-upload-key.jks" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
-            # 2. Fallback to repo's fixed my-upload-key.jks when password/alias secrets are configured
+          elif [ -z "$KEYSTORE_PATH" ] && [ -f "my-upload-key.jks" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            # 2. Fallback to repo's fixed my-upload-key.jks only when all signing secrets are configured
             if [ -n "$CM_ENV" ]; then
               echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$CM_ENV"
             fi
@@ -88,7 +89,7 @@ workflows:
             echo "Using fixed Release Keystore: $KEYSTORE_PATH (SHA-1 / SHA-256 stays identical on every build):"
             keytool -list -v -keystore "$KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | grep -E "SHA1:|SHA256:" || true
           else
-            echo "WARNING: Release keystore secrets (KEYSTORE_BASE64 or KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD) not set; falling back to debug.keystore:"
+            echo "WARNING: Release keystore secrets not fully set; falling back to debug.keystore:"
             keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
           fi
 
@@ -98,15 +99,15 @@ workflows:
 
       - name: Build Release APK
         script: |
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
 
       - name: Build Release AAB (App Bundle)
         script: |
-          ./gradlew bundleRelease --no-daemon --stacktrace
+          ./gradlew bundleRelease --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
 
       - name: Build Debug APK (fallback)
         script: |
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
 
     artifacts:
       - app/build/outputs/**/*.apk
@@ -131,7 +132,8 @@ workflows:
         - supabase_secrets
       vars:
         PACKAGE_NAME: "Com.yousnap.app"
-      java: 17
+        GRADLE_OPTS: "-Xmx4g -XX:MaxMetaspaceSize=1g"
+      java: 21
     scripts:
       - name: Set up environment and local properties
         script: |
@@ -139,6 +141,7 @@ workflows:
             echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
           fi
           yes | sdkmanager --licenses 2>/dev/null || true
+          sdkmanager "platforms;android-36.1" "build-tools;36.0.0" 2>/dev/null || true
           if [ -n "$SUPABASE_API_KEY" ]; then
             echo "SUPABASE_API_KEY=$SUPABASE_API_KEY" > .env
           elif [ -n "$SUPABASE_API" ]; then
@@ -174,7 +177,7 @@ workflows:
           chmod +x gradlew
       - name: Build Debug APK
         script: |
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
     artifacts:
       - app/build/outputs/**/*.apk
       - "**/*.apk"
