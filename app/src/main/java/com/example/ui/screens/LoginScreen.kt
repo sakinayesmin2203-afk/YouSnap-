@@ -87,10 +87,16 @@ fun LoginScreen(
     val coroutineScope = rememberCoroutineScope()
 
     val webClientId = remember(context) {
-        try {
-            context.getString(R.string.default_web_client_id)
-        } catch (_: Throwable) {
-            "87251634633-uc5e77coc96arckiac2si98e0ims7qfm.apps.googleusercontent.com"
+        val defaultClientId = "87251634633-uc5e77coc96arckiac2si98e0ims7qfm.apps.googleusercontent.com"
+        val webClientIdResId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        if (webClientIdResId != 0) {
+            try {
+                context.getString(webClientIdResId).takeIf { it.isNotBlank() } ?: defaultClientId
+            } catch (_: Throwable) {
+                defaultClientId
+            }
+        } else {
+            defaultClientId
         }
     }
     val credentialManager = remember(context) { CredentialManager.create(context) }

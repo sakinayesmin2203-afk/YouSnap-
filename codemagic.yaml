@@ -99,15 +99,15 @@ workflows:
 
       - name: Build Release APK
         script: |
-          ./gradlew assembleRelease --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
+          ./gradlew assembleRelease --no-daemon --max-workers=2 --no-configuration-cache --console=plain
 
       - name: Build Release AAB (App Bundle)
         script: |
-          ./gradlew bundleRelease --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
+          ./gradlew bundleRelease --no-daemon --max-workers=2 --no-configuration-cache --console=plain
 
       - name: Build Debug APK (fallback)
         script: |
-          ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
+          ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --console=plain
 
     artifacts:
       - app/build/outputs/**/*.apk
@@ -177,7 +177,7 @@ workflows:
           chmod +x gradlew
       - name: Build Debug APK
         script: |
-          ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --stacktrace
+          ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --console=plain
     artifacts:
       - app/build/outputs/**/*.apk
       - "**/*.apk"
