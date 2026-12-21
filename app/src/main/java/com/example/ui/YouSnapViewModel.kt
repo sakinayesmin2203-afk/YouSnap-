@@ -1931,6 +1931,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             try {
                                 try { auth.signOut() } catch (_: Throwable) {}
                                 try {
+                                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                        androidx.credentials.CredentialManager.create(app)
+                                            .clearCredentialState(androidx.credentials.ClearCredentialStateRequest())
+                                    }
+                                } catch (e: Throwable) {
+                                    android.util.Log.w("YouSnapViewModel", "CredentialManager clearCredentialState notice: ${e.message}")
+                                }
+                                try {
                                     val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
                                         com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
                                     ).requestEmail().build()
@@ -1951,6 +1959,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 try {
                     auth.signOut()
                 } catch (_: Throwable) {}
+                viewModelScope.launch(kotlinx.coroutines.NonCancellable) {
+                    try {
+                        androidx.credentials.CredentialManager.create(app)
+                            .clearCredentialState(androidx.credentials.ClearCredentialStateRequest())
+                    } catch (e: Throwable) {
+                        android.util.Log.w("YouSnapViewModel", "CredentialManager clearCredentialState notice: ${e.message}")
+                    }
+                }
                 try {
                     val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
                         com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
@@ -10004,18 +10020,28 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val normalizedEmail = email.trim().lowercase()
-        val defaultUsername = normalizedEmail.substringBefore("@").lowercase()
-            .replace(Regex("[^a-z0-9_]"), "")
-            .ifEmpty { "user" }
-            .take(50)
+        val initialInputEmail = email.trim().lowercase()
 
         pendingLogoutJob?.cancel()
         prefs.edit().remove("pending_logout_signout").apply()
+        isManualLogoutInProgress = false
+        isHandlingAccountDeletion = false
+        isHandlingRemoteSessionRevocation = false
+        isPasswordResetInProgress = false
         isAccountCreationInProgress = true
 
-        fun completeSignIn(uid: String) {
+        fun completeSignIn(
+            uid: String,
+            authEmail: String = "",
+            authDisplayName: String = ""
+        ) {
             isPinUnlockedForSession = false
+            val normalizedEmail = authEmail.trim().lowercase().ifBlank { initialInputEmail }
+            val defaultUsername = normalizedEmail.substringBefore("@").lowercase()
+                .replace(Regex("[^a-z0-9_]"), "")
+                .ifEmpty { "user" }
+                .take(50)
+            val resolvedName = name.trim().ifBlank { authDisplayName.trim() }.ifBlank { defaultUsername }
             val googleAuthPhotoUrl = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
                 photoURL = auth.currentUser?.photoUrl?.toString(),
                 profilePic = photoUrl,
@@ -10024,7 +10050,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val cachedProfile = loadProfileFromPrefs(uid, normalizedEmail)
             val initialProfile = (cachedProfile ?: ProfileEntity(
                 id = uid.hashCode(),
-                name = name.ifBlank { defaultUsername },
+                name = resolvedName,
                 username = defaultUsername,
                 email = normalizedEmail,
                 profilePic = googleAuthPhotoUrl
@@ -10032,7 +10058,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 val resolvedCachedPhoto = ProfilePhotoUtils.normalizeRemotePhotoUrl(base.profilePic)
                     .ifBlank { googleAuthPhotoUrl }
                 base.copy(
-                    name = base.name.ifBlank { name.ifBlank { defaultUsername } },
+                    name = base.name.ifBlank { resolvedName },
                     username = base.username.ifBlank { defaultUsername },
                     email = base.email.ifBlank { normalizedEmail },
                     profilePic = resolvedCachedPhoto
@@ -10049,13 +10075,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 val uniqueInitialProfile = initialProfile.copy(
                                     username = uniqueUsername,
                                     isPinEnabled = false,
-                                    appPin = ""
+                                    appPin = "",
+                                    monetizationStatus = "Not Eligible"
                                 )
                                 withContext(Dispatchers.IO) {
                                     awaitTask(userDocRef.set(buildUserDocMap(uniqueInitialProfile, uid), SetOptions.merge()))
                                     claimUsernameIndex(uid, uniqueUsername, normalizedEmail)
                                 }
                                 isAccountCreationInProgress = false
+                                hadSignedInFirebaseUser = true
                                 setPinUnlockPendingForUid(uid, false)
                                 isPinUnlockedForSession = true
                                 prefs.edit().remove("pending_logout_signout").apply()
@@ -10067,7 +10095,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 myFollowingCount.value = uniqueInitialProfile.followingCount
                                 monetizationStatus.value = normalizeMonetizationStatus(uniqueInitialProfile.monetizationStatus)
                                 saveProfileToPrefs(uniqueInitialProfile, uid)
-                                recordRegisteredGoogleEmail(normalizedEmail)
+                                if (normalizedEmail.isNotBlank()) {
+                                    recordRegisteredGoogleEmail(normalizedEmail)
+                                }
                                 loadProfileVisitsFromPrefs()
                                 recalculateCreatorStats()
                                 startListeningToFollowing()
@@ -10162,6 +10192,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
                         val finishLoginState = {
                             isAccountCreationInProgress = false
+                            hadSignedInFirebaseUser = true
                             val needsPinUnlock = requiresSecurityPinForProfile(resolvedProfile)
                             setPinUnlockPendingForUid(uid, needsPinUnlock)
                             isPinUnlockedForSession = !needsPinUnlock
@@ -10177,7 +10208,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             myFollowingCount.value = resolvedProfile.followingCount
                             monetizationStatus.value = resolvedMonetization
                             saveProfileToPrefs(resolvedProfile, uid)
-                            recordRegisteredGoogleEmail(normalizedEmail)
+                            if (normalizedEmail.isNotBlank()) {
+                                recordRegisteredGoogleEmail(normalizedEmail)
+                            }
                             if (cleanLower.isNotBlank()) {
                                 viewModelScope.launch(Dispatchers.IO) {
                                     claimUsernameIndex(uid, resolvedProfile.username.trim(), resolvedProfile.email)
@@ -10198,29 +10231,53 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         }
 
                         if (pendingSyncMap.isNotEmpty()) {
-                            userDocRef.set(pendingSyncMap, SetOptions.merge())
-                                .addOnSuccessListener { finishLoginState() }
-                                .addOnFailureListener { syncErr ->
-                                    isAccountCreationInProgress = false
-                                    android.util.Log.e("YouSnapViewModel", "Google Sign-In avatar Firestore sync failed: ${syncErr.message}", syncErr)
-                                    onError("Failed to update your Google profile photo in Firestore: ${syncErr.localizedMessage ?: "Please try again."}")
+                            viewModelScope.launch {
+                                try {
+                                    withTimeoutOrNull(4_000L) {
+                                        awaitTask(userDocRef.set(pendingSyncMap, SetOptions.merge()))
+                                    }
+                                } catch (syncErr: Throwable) {
+                                    android.util.Log.w("YouSnapViewModel", "Google Sign-In metadata sync notice: ${syncErr.message}")
                                 }
+                                finishLoginState()
+                            }
                         } else {
                             finishLoginState()
                         }
                     }
                 }
-                userDocRef.get(Source.SERVER)
-                    .addOnSuccessListener { doc -> handleUserDoc(doc) }
-                    .addOnFailureListener {
-                        userDocRef.get()
-                            .addOnSuccessListener { doc -> handleUserDoc(doc) }
-                            .addOnFailureListener { getErr ->
-                                isAccountCreationInProgress = false
-                                android.util.Log.e("YouSnapViewModel", "Google Sign-In Firestore fetch failed: ${getErr.message}", getErr)
-                                onError("Failed to connect to Firestore: ${getErr.localizedMessage ?: "Please check your internet connection and try again."}")
+                viewModelScope.launch {
+                    try {
+                        val doc = withTimeoutOrNull(8_000L) {
+                            try {
+                                awaitTask(userDocRef.get(Source.SERVER))
+                            } catch (_: Throwable) {
+                                null
                             }
+                        } ?: withTimeoutOrNull(5_000L) {
+                            try {
+                                awaitTask(userDocRef.get())
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        } ?: try {
+                            awaitTask(userDocRef.get(Source.CACHE))
+                        } catch (_: Throwable) {
+                            null
+                        }
+
+                        if (doc != null) {
+                            handleUserDoc(doc)
+                        } else {
+                            isAccountCreationInProgress = false
+                            onError("Failed to connect to Firestore. Please check your internet connection and try again.")
+                        }
+                    } catch (e: Throwable) {
+                        isAccountCreationInProgress = false
+                        android.util.Log.e("YouSnapViewModel", "Google Sign-In Firestore fetch failed: ${e.message}", e)
+                        onError("Failed to connect to Firestore: ${e.localizedMessage ?: "Please check your internet connection and try again."}")
                     }
+                }
             } catch (e: Throwable) {
                 isAccountCreationInProgress = false
                 android.util.Log.e("YouSnapViewModel", "Google Sign-In unexpected error: ${e.message}", e)
@@ -10232,34 +10289,49 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val credential = com.google.firebase.auth.GoogleAuthProvider.getCredential(idToken, null)
                 auth.signInWithCredential(credential).addOnSuccessListener { result ->
-                    val uid = result.user?.uid ?: auth.currentUser?.uid
+                    val signedInUser = result.user ?: auth.currentUser
+                    val uid = signedInUser?.uid
                     if (uid.isNullOrBlank()) {
                         isAccountCreationInProgress = false
                         onError("Could not obtain your Firebase account ID. Please try again.")
                     } else {
-                        completeSignIn(uid)
+                        completeSignIn(
+                            uid = uid,
+                            authEmail = signedInUser?.email.orEmpty(),
+                            authDisplayName = signedInUser?.displayName.orEmpty()
+                        )
                     }
                 }.addOnFailureListener { authErr ->
-                    val existingUid = auth.currentUser?.takeIf {
-                        it.email.equals(normalizedEmail, ignoreCase = true)
-                    }?.uid
-                    if (!existingUid.isNullOrBlank()) {
-                        completeSignIn(existingUid)
+                    val existingUser = auth.currentUser?.takeIf {
+                        initialInputEmail.isNotBlank() && it.email.equals(initialInputEmail, ignoreCase = true)
+                    }
+                    if (existingUser != null && existingUser.uid.isNotBlank()) {
+                        completeSignIn(
+                            uid = existingUser.uid,
+                            authEmail = existingUser.email.orEmpty(),
+                            authDisplayName = existingUser.displayName.orEmpty()
+                        )
                     } else {
                         isAccountCreationInProgress = false
+                        android.util.Log.e("YouSnapViewModel", "Firebase Google auth failed: ${authErr.message}", authErr)
                         onError("Firebase Google authentication failed: ${authErr.localizedMessage ?: "Please try again."}")
                     }
                 }
             } catch (e: Throwable) {
                 isAccountCreationInProgress = false
+                android.util.Log.e("YouSnapViewModel", "Firebase Google auth exception: ${e.message}", e)
                 onError("Firebase Google authentication error: ${e.localizedMessage ?: "Please try again."}")
             }
         } else {
-            val existingUid = auth.currentUser?.takeIf {
-                it.email.equals(normalizedEmail, ignoreCase = true)
-            }?.uid
-            if (!existingUid.isNullOrBlank()) {
-                completeSignIn(existingUid)
+            val existingUser = auth.currentUser?.takeIf {
+                initialInputEmail.isNotBlank() && it.email.equals(initialInputEmail, ignoreCase = true)
+            }
+            if (existingUser != null && existingUser.uid.isNotBlank()) {
+                completeSignIn(
+                    uid = existingUser.uid,
+                    authEmail = existingUser.email.orEmpty(),
+                    authDisplayName = existingUser.displayName.orEmpty()
+                )
             } else {
                 isAccountCreationInProgress = false
                 onError("Google Sign-In token is missing. Please try signing in again.")

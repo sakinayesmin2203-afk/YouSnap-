@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import com.example.ui.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,15 +52,24 @@ import com.example.ui.Screen
 import com.example.ui.YouSnapViewModel
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
-import com.google.android.gms.common.ConnectionResult
-import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.CustomCredential
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+
+private tailrec fun Context?.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,64 +86,82 @@ fun LoginScreen(
     var isLoading by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
-    // Configure Google Sign-In Client
-    val googleSignInClient = remember(context) {
+    val webClientId = remember(context) {
+        try {
+            context.getString(R.string.default_web_client_id)
+        } catch (_: Throwable) {
+            "87251634633-uc5e77coc96arckiac2si98e0ims7qfm.apps.googleusercontent.com"
+        }
+    }
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    // Legacy Google Sign-In Client (used as fallback when Credential Manager is unavailable)
+    val googleSignInClient = remember(context, webClientId) {
         val gsoBuilder = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestEmail()
             .requestProfile()
-
-        val defaultClientId = "87251634633-uc5e77coc96arckiac2si98e0ims7qfm.apps.googleusercontent.com"
-        val webClientIdResId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
-        val webClientId = if (webClientIdResId != 0) {
-            try {
-                context.getString(webClientIdResId)
-            } catch (e: Throwable) {
-                defaultClientId
-            }
-        } else {
-            defaultClientId
-        }
         if (webClientId.isNotBlank()) {
             gsoBuilder.requestIdToken(webClientId)
         }
         GoogleSignIn.getClient(context, gsoBuilder.build())
     }
 
-    // Google Sign-In Activity Result Launcher
+    // Legacy Google Sign-In Activity Result Launcher
     val googleSignInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode != Activity.RESULT_OK || result.data == null) {
-            android.util.Log.w("LoginScreen", "Google Sign-In Activity Canceled or Failed")
+        val intentData = result.data
+        if (intentData == null) {
+            android.util.Log.w("LoginScreen", "Google Sign-In returned null data (resultCode=${result.resultCode})")
             isLoading = false
+            if (result.resultCode != Activity.RESULT_CANCELED) {
+                errorDialogText = "Google Sign-In did not return account data. Please try again."
+            }
             return@rememberLauncherForActivityResult
         }
 
         try {
-            val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+            val task = GoogleSignIn.getSignedInAccountFromIntent(intentData)
             val account = try {
                 task.getResult(ApiException::class.java)
             } catch (e: ApiException) {
-                android.util.Log.e("LoginScreen", "ApiException in GoogleSignIn (${e.statusCode}): ${e.message}")
+                android.util.Log.e("LoginScreen", "ApiException in GoogleSignIn (${e.statusCode}): ${e.message}", e)
                 isLoading = false
-                errorDialogText = "Google Sign-In failed (code ${e.statusCode}). Please try again."
+                when (e.statusCode) {
+                    GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
+                    CommonStatusCodes.CANCELED -> {
+                        // User cancelled the account picker
+                    }
+                    CommonStatusCodes.DEVELOPER_ERROR -> {
+                        errorDialogText = "Google Sign-In failed (code 10: DEVELOPER_ERROR). This APK's signing SHA-1 fingerprint does not match the Android OAuth client in Firebase Console / google-services.json."
+                    }
+                    GoogleSignInStatusCodes.SIGN_IN_FAILED -> {
+                        errorDialogText = "Google Sign-In failed (code 12500). Please check Google Play Services and your Firebase OAuth SHA-1 configuration."
+                    }
+                    CommonStatusCodes.NETWORK_ERROR -> {
+                        errorDialogText = "Network error during Google Sign-In. Please check your internet connection and try again."
+                    }
+                    else -> {
+                        errorDialogText = "Google Sign-In failed (code ${e.statusCode}). Please try again."
+                    }
+                }
                 return@rememberLauncherForActivityResult
             } catch (e: Throwable) {
-                android.util.Log.e("LoginScreen", "Error in getSignedInAccountFromIntent: ${e.message}")
+                android.util.Log.e("LoginScreen", "Error in getSignedInAccountFromIntent: ${e.message}", e)
                 isLoading = false
                 errorDialogText = "Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}"
                 return@rememberLauncherForActivityResult
             }
 
-            val email = account?.email
-            if (email.isNullOrBlank()) {
+            val email = account?.email.orEmpty().trim()
+            val idToken = account?.idToken
+            if (idToken.isNullOrBlank()) {
                 isLoading = false
-                errorDialogText = "Could not read your Google email. Please select a Google account again."
+                errorDialogText = "Google Sign-In could not obtain an ID token. Please verify your Firebase Web Client ID and SHA-1 setup."
                 return@rememberLauncherForActivityResult
             }
-            val idToken = account.idToken
-            val displayName = account.displayName ?: email.split("@").firstOrNull() ?: "Google User"
-            val photoUrl = account.photoUrl?.toString() ?: ""
+            val displayName = account?.displayName ?: email.substringBefore("@").ifBlank { "Google User" }
+            val photoUrl = account?.photoUrl?.toString() ?: ""
 
             viewModel.handleGoogleSignInSuccess(
                 email = email,
@@ -149,9 +178,32 @@ fun LoginScreen(
                 }
             )
         } catch (e: Throwable) {
-            android.util.Log.e("LoginScreen", "Google Sign-In General Error: ${e.message}")
+            android.util.Log.e("LoginScreen", "Google Sign-In General Error: ${e.message}", e)
             isLoading = false
             errorDialogText = "Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}"
+        }
+    }
+
+    fun launchLegacyGoogleSignIn() {
+        try {
+            val lastSignedIn = GoogleSignIn.getLastSignedInAccount(context)
+            if (lastSignedIn != null) {
+                googleSignInClient.signOut().addOnCompleteListener {
+                    try {
+                        googleSignInLauncher.launch(googleSignInClient.signInIntent)
+                    } catch (e: Throwable) {
+                        android.util.Log.e("LoginScreen", "Google Sign-In launch failed: ${e.message}", e)
+                        isLoading = false
+                        errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
+                    }
+                }
+            } else {
+                googleSignInLauncher.launch(googleSignInClient.signInIntent)
+            }
+        } catch (e: Throwable) {
+            android.util.Log.e("LoginScreen", "Google Sign-In signOut/launch failed: ${e.message}", e)
+            isLoading = false
+            errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
         }
     }
 
@@ -467,22 +519,64 @@ fun LoginScreen(
                     // Social Button: Google (Outlined, Multi-color G logo, Continue with Google)
                     Button(
                         onClick = {
+                            if (isLoading) return@Button
+                            val activity = context.findActivity()
+                            if (activity == null) {
+                                errorDialogText = "Unable to launch Google Sign-In without an Activity context."
+                                return@Button
+                            }
                             isLoading = true
-                            try {
-                                googleSignInClient.signOut().addOnCompleteListener {
-                                    try {
-                                        val signInIntent = googleSignInClient.signInIntent
-                                        googleSignInLauncher.launch(signInIntent)
-                                    } catch (e: Throwable) {
-                                        android.util.Log.e("LoginScreen", "Google Sign-In launch failed: ${e.message}")
-                                        isLoading = false
-                                        Toast.makeText(context, "Google Sign-In error: ${e.message}", Toast.LENGTH_SHORT).show()
+                            coroutineScope.launch {
+                                try {
+                                    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = webClientId).build()
+                                    val request = GetCredentialRequest.Builder()
+                                        .addCredentialOption(signInOption)
+                                        .build()
+                                    val credential = credentialManager.getCredential(activity, request).credential
+                                    if (credential is CustomCredential &&
+                                        credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                                    ) {
+                                        val googleCred = GoogleIdTokenCredential.createFrom(credential.data)
+                                        val idToken = googleCred.idToken
+                                        val email = googleCred.id.trim()
+                                        val displayName = googleCred.displayName
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?: email.substringBefore("@").ifBlank { "Google User" }
+                                        val photoUrl = googleCred.profilePictureUri?.toString() ?: ""
+                                        if (idToken.isBlank()) {
+                                            launchLegacyGoogleSignIn()
+                                        } else {
+                                            viewModel.handleGoogleSignInSuccess(
+                                                email = email,
+                                                name = displayName,
+                                                idToken = idToken,
+                                                photoUrl = photoUrl,
+                                                onSuccess = {
+                                                    isLoading = false
+                                                    onLoginSuccess()
+                                                },
+                                                onError = { err ->
+                                                    isLoading = false
+                                                    errorDialogText = err
+                                                }
+                                            )
+                                        }
+                                    } else {
+                                        android.util.Log.w("LoginScreen", "Unexpected credential type: ${credential.type}, falling back to legacy GoogleSignIn")
+                                        launchLegacyGoogleSignIn()
                                     }
+                                } catch (e: GetCredentialCancellationException) {
+                                    android.util.Log.w("LoginScreen", "Google Sign-In cancelled or dismissed: ${e.message}", e)
+                                    isLoading = false
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: GetCredentialException) {
+                                    android.util.Log.w("LoginScreen", "CredentialManager GetCredentialException (${e.type}): ${e.message}, falling back to legacy GoogleSignIn", e)
+                                    launchLegacyGoogleSignIn()
+                                } catch (e: Exception) {
+                                    android.util.Log.w("LoginScreen", "CredentialManager Sign-In error: ${e.message}, falling back to legacy GoogleSignIn", e)
+                                    launchLegacyGoogleSignIn()
                                 }
-                            } catch (e: Throwable) {
-                                android.util.Log.e("LoginScreen", "Google Sign-In signOut/launch failed: ${e.message}")
-                                isLoading = false
-                                Toast.makeText(context, "Google Sign-In error: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White),
