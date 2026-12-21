@@ -128,6 +128,7 @@ fun HomeScreen(
     val userPrivacyMap by viewModel.userPrivacyMap.collectAsState()
     val otherUserIsFollowing by viewModel.otherUserIsFollowing.collectAsState()
     val followedTargetUids by viewModel.followedTargetUids.collectAsState()
+    val dataSaverEnabled by viewModel.dataSaverMode.collectAsState()
     val currentUid = viewModel.activeUserUid().orEmpty()
 
     val visiblePersonalPhotos = remember(personalPhotos, userPrivacyMap, otherUserIsFollowing, followedTargetUids, currentProfile, currentUid) {
@@ -189,9 +190,10 @@ fun HomeScreen(
         reelToReport != null
     val canAutoPlayFeed = isLifecycleResumed && !isAnyOverlayOpen
 
-    val activePlayingFeedKey by remember {
+    val activePlayingFeedKey by remember(dataSaverEnabled) {
         derivedStateOf {
             if (!canAutoPlayFeed) return@derivedStateOf null
+            val minVisibleFraction = if (dataSaverEnabled) 0.60f else 0.30f
             val layoutInfo = listState.layoutInfo
             val viewportStart = layoutInfo.viewportStartOffset
             val viewportEnd = layoutInfo.viewportEndOffset
@@ -204,7 +206,7 @@ fun HomeScreen(
                     val itemStart = info.offset
                     val itemEnd = info.offset + info.size
                     val visiblePx = (minOf(itemEnd, viewportEnd) - maxOf(itemStart, viewportStart)).coerceAtLeast(0)
-                    if (info.size > 0 && visiblePx >= (info.size * 0.30f).toInt()) {
+                    if (info.size > 0 && visiblePx >= (info.size * minVisibleFraction).toInt()) {
                         (info.key as String) to visiblePx
                     } else null
                 }
@@ -213,8 +215,18 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(activePlayingFeedKey, visibleReels) {
-        val activeKey = activePlayingFeedKey ?: return@LaunchedEffect
+    var debouncedPlayingFeedKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(activePlayingFeedKey, dataSaverEnabled) {
+        if (!dataSaverEnabled || activePlayingFeedKey == null) {
+            debouncedPlayingFeedKey = activePlayingFeedKey
+        } else {
+            delay(200L)
+            debouncedPlayingFeedKey = activePlayingFeedKey
+        }
+    }
+
+    LaunchedEffect(debouncedPlayingFeedKey, visibleReels) {
+        val activeKey = debouncedPlayingFeedKey ?: return@LaunchedEffect
         if (!activeKey.startsWith("reel_")) return@LaunchedEffect
         val activeReel = visibleReels.firstOrNull { reel ->
             "reel_${reel.id}_${reel.timestamp}_${reel.mediaUrl.hashCode()}" == activeKey
@@ -895,7 +907,8 @@ fun HomeScreen(
                                     reel = reel,
                                     shareUrl = viewModel.getReelShareUrl(reel),
                                     isOwner = isReelOwner,
-                                    isAutoPlayActive = canAutoPlayFeed && activePlayingFeedKey == itemKey,
+                                    isAutoPlayActive = canAutoPlayFeed && debouncedPlayingFeedKey == itemKey,
+                                    dataSaverMode = dataSaverEnabled,
                                     isMuted = isFeedMuted,
                                     onToggleMute = { isFeedMuted = !isFeedMuted },
                                     onDeleteClick = if (isReelOwner) {
@@ -946,7 +959,7 @@ fun HomeScreen(
                                 val adKey = "home_ad_${entry.adSlotId}"
                                 HomeFeedNativeVideoAdCard(
                                     adSlotId = entry.adSlotId,
-                                    isAutoPlayActive = canAutoPlayFeed && activePlayingFeedKey == adKey,
+                                    isAutoPlayActive = canAutoPlayFeed && debouncedPlayingFeedKey == adKey,
                                     adUnitId = entry.adUnitId
                                 )
                             }
@@ -1632,6 +1645,7 @@ fun InstagramFeedPost(
     shareUrl: String = "",
     isOwner: Boolean = false,
     isAutoPlayActive: Boolean = false,
+    dataSaverMode: Boolean = false,
     isMuted: Boolean = false,
     onToggleMute: () -> Unit = {},
     onDeleteClick: (() -> Unit)? = null,
@@ -1921,6 +1935,8 @@ fun InstagramFeedPost(
             if (isAutoPlayActive && reel.mediaUrl.isNotBlank()) {
                 CdnVideoPlayer(
                     videoUrl = reel.mediaUrl,
+                    lowQualityVideoUrl = reel.mediaUrl360p,
+                    dataSaverMode = dataSaverMode,
                     modifier = Modifier.fillMaxSize(),
                     autoPlay = true,
                     isLooping = true,
@@ -2386,6 +2402,7 @@ fun StoryPlaybackDialog(
     // Story data from real-time Firebase Firestore + immediate local allStories fallback
     val storyState by viewModel.currentStoryState.collectAsState()
     val allStoriesList by viewModel.allStories.collectAsState()
+    val dataSaverEnabled by viewModel.dataSaverMode.collectAsState()
     val resolvedStory = remember(storyState, allStoriesList, activeUsername, activeStoryDocId, activeStoryUid, isAdSlide) {
         if (isAdSlide) {
             null
@@ -2624,6 +2641,8 @@ fun StoryPlaybackDialog(
                         // VIDEO PLAYER FOR STORIES
                         CdnVideoPlayer(
                             videoUrl = mediaModel,
+                            lowQualityVideoUrl = resolvedStory?.mediaUrl360p.orEmpty(),
+                            dataSaverMode = dataSaverEnabled,
                             modifier = Modifier.fillMaxSize(),
                             autoPlay = !shouldPauseTimer,
                             isLooping = false,

@@ -47,7 +47,8 @@ fun ReelItem(
     onCommentClick: () -> Unit,
     onFollowToggle: () -> Unit,
     onShareClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    dataSaverMode: Boolean = false
 ) {
     // Interactive scale animation on double tap or like click
     var likeScale by remember { mutableStateOf(1f) }
@@ -98,6 +99,8 @@ fun ReelItem(
         if (reel.mediaUrl.isNotEmpty()) {
             CdnVideoPlayer(
                 videoUrl = reel.mediaUrl,
+                lowQualityVideoUrl = reel.mediaUrl360p,
+                dataSaverMode = dataSaverMode,
                 modifier = Modifier.fillMaxSize(),
                 autoPlay = true,
                 isLooping = true

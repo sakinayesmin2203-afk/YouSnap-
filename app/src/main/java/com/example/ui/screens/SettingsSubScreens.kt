@@ -3646,9 +3646,7 @@ fun DataStorageScreen(
     settings: SettingsEntity,
     onBack: () -> Unit
 ) {
-    var dataSaverEnabled by remember { mutableStateOf(settings.dataSaver) }
-    var downloadWifiOnly by remember { mutableStateOf(true) }
-    var autoSaveGallery by remember { mutableStateOf(false) }
+    var dataSaverEnabled by remember(settings.dataSaver) { mutableStateOf(settings.dataSaver) }
 
     var cacheSizeMb by remember { mutableFloatStateOf(45.2f) }
 
@@ -3680,49 +3678,9 @@ fun DataStorageScreen(
                     checked = dataSaverEnabled,
                     onCheckedChange = {
                         dataSaverEnabled = it
-                        viewModel.toggleDataSaver()
+                        viewModel.setDataSaverEnabled(it)
                     },
                     modifier = Modifier.testTag("data_saver_switch")
-                )
-            }
-
-            // Download Over Wi-Fi Only Switch
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Download Over Wi-Fi Only", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Text("Download high-res media, posts, and offline reels over Wi-Fi networks only.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
-                }
-                Switch(
-                    checked = downloadWifiOnly,
-                    onCheckedChange = {
-                        downloadWifiOnly = it
-                        Toast.makeText(viewModel.app, if (it) "Download on Wi-Fi only enabled" else "Cellular downloads allowed", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.testTag("download_wifi_switch")
-                )
-            }
-
-            // Auto-Save to Gallery Switch
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-Save to Gallery", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Text("Automatically save photos & reels captured in YouSnap to device gallery.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
-                }
-                Switch(
-                    checked = autoSaveGallery,
-                    onCheckedChange = {
-                        autoSaveGallery = it
-                        Toast.makeText(viewModel.app, if (it) "Auto-save to gallery enabled" else "Auto-save disabled", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.testTag("autosave_gallery_switch")
                 )
             }
 

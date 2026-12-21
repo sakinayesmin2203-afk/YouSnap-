@@ -87,6 +87,7 @@ fun ReelsScreen(
     val screenHeight = configuration.screenHeightDp.dp
     
     val currentUserProfile by viewModel.profileState.collectAsState()
+    val dataSaverEnabled by viewModel.dataSaverMode.collectAsState()
     
     val userPrivacyMap by viewModel.userPrivacyMap.collectAsState()
     val isFollowingMap by viewModel.otherUserIsFollowing.collectAsState()
@@ -226,7 +227,7 @@ fun ReelsScreen(
                         .fillMaxSize()
                         .testTag("reels_vertical_feed"),
                     flingBehavior = flingBehavior,
-                    beyondViewportPageCount = 1,
+                    beyondViewportPageCount = if (dataSaverEnabled) 0 else 1,
                     key = { index ->
                         when (val item = feedItems[index]) {
                             is ReelsFeedItem.Video -> "reel_${item.reel.id}_${item.reel.timestamp}_${item.reel.mediaUrl.hashCode()}"
@@ -247,6 +248,7 @@ fun ReelsScreen(
                                     reel = item.reel,
                                     viewModel = viewModel,
                                     isActive = isItemActive,
+                                    dataSaverMode = dataSaverEnabled,
                                     onLikeToggle = { viewModel.toggleLikeReel(item.reel) },
                                     onCommentClick = {
                                         viewModel.loadCommentsForReel(item.reel.id)
@@ -324,6 +326,7 @@ fun ReelViewportItem(
     reel: ReelEntity,
     viewModel: YouSnapViewModel,
     isActive: Boolean = true,
+    dataSaverMode: Boolean = false,
     onLikeToggle: () -> Unit,
     onCommentClick: () -> Unit,
     onFollowToggle: () -> Unit,
@@ -375,6 +378,8 @@ fun ReelViewportItem(
         if (reel.mediaUrl.isNotEmpty()) {
             CdnVideoPlayer(
                 videoUrl = reel.mediaUrl,
+                lowQualityVideoUrl = reel.mediaUrl360p,
+                dataSaverMode = dataSaverMode,
                 modifier = Modifier.fillMaxSize(),
                 autoPlay = isActive,
                 isLooping = true

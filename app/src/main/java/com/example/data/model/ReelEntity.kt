@@ -22,6 +22,7 @@ data class ReelEntity(
     val timestamp: Long = System.currentTimeMillis(),
     val viewsCount: Int = 0,
     val mediaUrl: String = "",
+    val mediaUrl360p: String = "",
     val thumbnailUrl: String = "",
     val isViral: Boolean = false,
     val viralDurationDays: Int = 0,

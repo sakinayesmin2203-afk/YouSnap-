@@ -282,6 +282,28 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         return profile.isPinEnabled && profile.appPin.trim().isNotBlank()
     }
 
+    private fun pinUnlockPendingKey(uid: String): String {
+        return "pin_unlock_pending_" + uid.trim().replace(Regex("[^a-zA-Z0-9_-]"), "_")
+    }
+
+    private fun isPinUnlockPendingForUid(uid: String?): Boolean {
+        val cleanUid = uid?.trim().orEmpty()
+        if (cleanUid.isBlank()) return false
+        return prefs.getBoolean(pinUnlockPendingKey(cleanUid), false)
+    }
+
+    private fun setPinUnlockPendingForUid(uid: String?, pending: Boolean) {
+        val cleanUid = uid?.trim().orEmpty()
+        if (cleanUid.isBlank()) return
+        prefs.edit().apply {
+            if (pending) {
+                putBoolean(pinUnlockPendingKey(cleanUid), true)
+            } else {
+                remove(pinUnlockPendingKey(cleanUid))
+            }
+        }.apply()
+    }
+
     val registeredEmailOrPhone = MutableStateFlow("")
     val registeredPassword = MutableStateFlow("")
     val adminPassword = MutableStateFlow("admin123")
@@ -317,11 +339,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         try {
             val savedPush = prefs.getBoolean("push_notifications_enabled", true)
             val savedQuiet = prefs.getBoolean("quiet_mode_enabled", false)
+            val savedDataSaver = prefs.getBoolean("data_saver_enabled", false)
             pushNotificationsEnabled.value = savedPush
             quietModeEnabled.value = savedQuiet
+            dataSaverMode.value = savedDataSaver
             _settingsState.value = _settingsState.value.copy(
                 pushNotifications = savedPush,
-                quietMode = savedQuiet
+                quietMode = savedQuiet,
+                dataSaver = savedDataSaver
             )
             YouSnapNotificationHelper.ensureChannel(app)
         } catch (_: Throwable) {}
@@ -347,6 +372,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             prefs.edit().remove("pending_logout_signout").apply()
             currentUser.value = null
         } else if (auth.currentUser != null) {
+            isPinUnlockedForSession = !isPinUnlockPendingForUid(auth.currentUser?.uid)
             try { fetchAndSyncUserProfile() } catch (e: Throwable) {}
             try { startListeningToFeedAndContent() } catch (e: Throwable) {}
             try { refreshHomeFeed() } catch (e: Throwable) {}
@@ -1588,10 +1614,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             activeScreen !is Screen.PinLock
                         if (!preserveLocalPin && !doc.metadata.isFromCache) {
                             if (requiresSecurityPinForProfile(resolvedProfile)) {
-                                if (!isPinUnlockedForSession && isInAuthenticatedContent) {
-                                    clearAndNavigateTo(Screen.PinLock)
+                                if (isPinUnlockPendingForUid(uid)) {
+                                    if (!isPinUnlockedForSession && isInAuthenticatedContent) {
+                                        clearAndNavigateTo(Screen.PinLock)
+                                    }
+                                } else {
+                                    isPinUnlockedForSession = true
+                                    if (activeScreen is Screen.PinLock) {
+                                        clearAndNavigateTo(Screen.Home)
+                                    }
                                 }
                             } else {
+                                setPinUnlockPendingForUid(uid, false)
                                 isPinUnlockedForSession = true
                                 if (activeScreen is Screen.PinLock) {
                                     clearAndNavigateTo(Screen.Home)
@@ -1660,6 +1694,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 usersByUid.value = userProfileByUidMap.toMap()
                                 _profileState.value = baseProfile
                                 _settingsState.value = _settingsState.value.copy(appPin = "", isPinEnabled = false)
+                                setPinUnlockPendingForUid(uid, false)
                                 isPinUnlockedForSession = true
                                 saveProfileToPrefs(baseProfile, uid)
                             } catch (e: Exception) {
@@ -1697,41 +1732,45 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 startListeningToAccountStatus()
                 registerCurrentDeviceSession(uidOverride = firebaseUser.uid, isFreshLogin = false)
                 startListeningToLoginSessions()
-                if (requiresSecurityPinForProfile(_profileState.value)) {
-                    isPinUnlockedForSession = false
-                    clearAndNavigateTo(Screen.PinLock)
-                } else {
-                    isPinUnlockedForSession = false
-                    viewModelScope.launch {
-                        val serverDoc = withTimeoutOrNull(2_000L) {
-                            try {
-                                awaitTask(db.collection("users").document(firebaseUser.uid).get(Source.SERVER))
-                            } catch (_: Throwable) {
-                                null
+                if (isPinUnlockPendingForUid(firebaseUser.uid)) {
+                    if (requiresSecurityPinForProfile(_profileState.value)) {
+                        isPinUnlockedForSession = false
+                        clearAndNavigateTo(Screen.PinLock)
+                    } else {
+                        isPinUnlockedForSession = false
+                        viewModelScope.launch {
+                            val serverDoc = withTimeoutOrNull(2_000L) {
+                                try {
+                                    awaitTask(db.collection("users").document(firebaseUser.uid).get(Source.SERVER))
+                                } catch (_: Throwable) {
+                                    null
+                                }
                             }
-                        }
-                        val remoteProfile = serverDoc?.takeIf { it.exists() }?.let { extractUserProfileFromDoc(it) }
-                        if (remoteProfile != null) {
-                            registerResolvedUser(firebaseUser.uid, remoteProfile, serverDoc.getBoolean("isPrivateAccount"))
-                            usersByUid.value = userProfileByUidMap.toMap()
-                            _profileState.value = remoteProfile
-                            _settingsState.value = _settingsState.value.copy(
-                                appPin = remoteProfile.appPin,
-                                isPinEnabled = remoteProfile.isPinEnabled
-                            )
-                            saveProfileToPrefs(remoteProfile, firebaseUser.uid)
-                        }
-                        val effectiveProfile = remoteProfile ?: _profileState.value
-                        if (requiresSecurityPinForProfile(effectiveProfile)) {
-                            isPinUnlockedForSession = false
-                            clearAndNavigateTo(Screen.PinLock)
-                        } else {
-                            if (serverDoc != null) {
+                            val remoteProfile = serverDoc?.takeIf { it.exists() }?.let { extractUserProfileFromDoc(it) }
+                            if (remoteProfile != null) {
+                                registerResolvedUser(firebaseUser.uid, remoteProfile, serverDoc.getBoolean("isPrivateAccount"))
+                                usersByUid.value = userProfileByUidMap.toMap()
+                                _profileState.value = remoteProfile
+                                _settingsState.value = _settingsState.value.copy(
+                                    appPin = remoteProfile.appPin,
+                                    isPinEnabled = remoteProfile.isPinEnabled
+                                )
+                                saveProfileToPrefs(remoteProfile, firebaseUser.uid)
+                            }
+                            val effectiveProfile = remoteProfile ?: _profileState.value
+                            if (requiresSecurityPinForProfile(effectiveProfile)) {
+                                isPinUnlockedForSession = false
+                                clearAndNavigateTo(Screen.PinLock)
+                            } else {
+                                setPinUnlockPendingForUid(firebaseUser.uid, false)
                                 isPinUnlockedForSession = true
+                                clearAndNavigateTo(Screen.Home)
                             }
-                            clearAndNavigateTo(Screen.Home)
                         }
                     }
+                } else {
+                    isPinUnlockedForSession = true
+                    clearAndNavigateTo(Screen.Home)
                 }
             } else {
                 prefs.edit().remove("active_user_email").remove("active_user_uid").apply()
@@ -1806,6 +1845,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 .remove("active_user_uid")
             if (!signingOutUid.isNullOrBlank()) {
                 editor.remove("session_login_ts_$signingOutUid")
+                editor.remove(pinUnlockPendingKey(signingOutUid))
             }
             if (deleteOwnRemoteSession && signingOutUser != null && !signingOutUid.isNullOrBlank()) {
                 editor.putBoolean("pending_logout_signout", true)
@@ -2494,6 +2534,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
         viewModelScope.launch {
             var fileToUpload: File? = null
+            var dataSaverVideoFile: File? = null
             val timestamp = System.currentTimeMillis()
             val extension = if (isVideo) "mp4" else "jpg"
             val currentProfile = profileState.value
@@ -2501,23 +2542,27 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val safeOwner = ownerUsername.lowercase().replace(Regex("[^a-z0-9_]"), "").ifEmpty { "user" }.take(32)
             val prefix = if (isStory) "story" else "yousnap"
             val filename = "${prefix}__${safeOwner}__${timestamp}.$extension"
+            val filename360p = "${prefix}__${safeOwner}__${timestamp}_360p.$extension"
             val contentType = if (isVideo) "video/mp4" else "image/jpeg"
 
             try {
-                // Stage 1: Prepare / Compress Video (0% -> 40% for videos, 0% -> 8% for photos)
+                // Stage 1: Prepare / Compress Video (0% -> 42% for videos, 0% -> 8% for photos)
                 if (isVideo) {
                     var compressionFailed = false
                     VideoCompressor.compressVideoFlow(
                         context = app,
-                        inputUri = mediaUri
+                        inputUri = mediaUri,
+                        maxShortSidePx = VideoCompressor.STANDARD_MAX_SHORT_SIDE_PX,
+                        targetBitrateBps = VideoCompressor.STANDARD_TARGET_VIDEO_BITRATE_BPS,
+                        fileTag = "480p"
                     ).collect { state ->
                         when (state) {
                             is CompressionState.Progress -> {
-                                b2UploadProgress.value = (state.fraction * 0.40f).coerceIn(0f, 0.40f)
+                                b2UploadProgress.value = (state.fraction * 0.28f).coerceIn(0f, 0.28f)
                             }
                             is CompressionState.Completed -> {
                                 fileToUpload = state.file
-                                b2UploadProgress.value = 0.40f
+                                b2UploadProgress.value = 0.28f
                             }
                             is CompressionState.Error -> {
                                 android.util.Log.e("YouSnapViewModel", "Compression failed, using original: ${state.exception.message}")
@@ -2540,8 +2585,44 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             }
                             fallbackFile
                         }
-                        b2UploadProgress.value = 0.40f
+                        b2UploadProgress.value = 0.28f
                     }
+
+                    // Generate a lightweight 360p version from the 480p file for Data Saver Mode (~50% data reduction)
+                    val standardVideoFile = fileToUpload
+                    if (standardVideoFile != null && standardVideoFile.exists() && standardVideoFile.length() > 0L) {
+                        uploadStatusMessage.value = "Optimizing Data Saver version..."
+                        var lowResCandidate: File? = null
+                        VideoCompressor.compressVideoFlow(
+                            context = app,
+                            inputUri = Uri.fromFile(standardVideoFile),
+                            maxShortSidePx = VideoCompressor.DATA_SAVER_MAX_SHORT_SIDE_PX,
+                            targetBitrateBps = VideoCompressor.DATA_SAVER_TARGET_VIDEO_BITRATE_BPS,
+                            fileTag = "360p"
+                        ).collect { state ->
+                            when (state) {
+                                is CompressionState.Progress -> {
+                                    b2UploadProgress.value = (0.28f + (state.fraction * 0.14f)).coerceIn(0.28f, 0.42f)
+                                }
+                                is CompressionState.Completed -> {
+                                    lowResCandidate = state.file
+                                    b2UploadProgress.value = 0.42f
+                                }
+                                is CompressionState.Error -> {
+                                    android.util.Log.w("YouSnapViewModel", "360p Data Saver compression skipped: ${state.exception.message}")
+                                }
+                            }
+                        }
+                        if (lowResCandidate != null &&
+                            lowResCandidate!!.exists() &&
+                            lowResCandidate!!.length() in 1L until (standardVideoFile.length() * 88L / 100L)
+                        ) {
+                            dataSaverVideoFile = lowResCandidate
+                        } else {
+                            try { lowResCandidate?.delete() } catch (_: Exception) {}
+                        }
+                    }
+                    b2UploadProgress.value = 0.42f
                 } else {
                     fileToUpload = prepareUploadPhotoFile(mediaUri, File(app.cacheDir, filename))
                     b2UploadProgress.value = 0.08f
@@ -2564,9 +2645,71 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     ""
                 }
 
-                // Stage 2: Upload Media File (Videos: 40% -> 90% | Photos: 8% -> 90%)
-                val uploadStart = if (isVideo) 0.40f else 0.08f
-                val uploadRange = 0.90f - uploadStart
+                suspend fun uploadSingleMediaFile(
+                    fileToSend: File,
+                    remoteName: String,
+                    progressStart: Float,
+                    progressEnd: Float
+                ): Pair<String?, String?> {
+                    val range = (progressEnd - progressStart).coerceAtLeast(0.01f)
+                    var primaryResult: UploadResult? = null
+                    supabaseRepository.uploadFileFlow(
+                        file = fileToSend,
+                        filename = remoteName,
+                        contentType = contentType
+                    ).collect { transferState ->
+                        when (transferState) {
+                            is UploadTransferState.Progress -> {
+                                b2UploadProgress.value = (progressStart + (transferState.fraction * range))
+                                    .coerceIn(progressStart, progressEnd)
+                            }
+                            is UploadTransferState.Completed -> {
+                                primaryResult = transferState.result
+                            }
+                        }
+                    }
+
+                    var resolvedUrl = primaryResult?.takeIf { it.isSuccess && !it.fileUrl.isNullOrBlank() }?.fileUrl
+                    var failureDetail = primaryResult?.errorMessage
+
+                    if (resolvedUrl.isNullOrBlank()) {
+                        android.util.Log.w(
+                            "YouSnapViewModel",
+                            "Primary media upload failed (${failureDetail ?: "unknown"}); attempting Firebase Storage fallback..."
+                        )
+                        uploadStatusMessage.value = "Uploading via cloud backup..."
+                        b2UploadProgress.value = progressStart
+                        val fbStorageResult = uploadMediaFileToFirebaseStorage(
+                            file = fileToSend,
+                            uid = verifiedAuthUid,
+                            filename = remoteName,
+                            contentType = contentType,
+                            isVideo = isVideo,
+                            isStory = isStory,
+                            onProgress = { frac ->
+                                b2UploadProgress.value = (progressStart + (frac * range))
+                                    .coerceIn(progressStart, progressEnd)
+                            }
+                        )
+                        if (fbStorageResult.isSuccess) {
+                            resolvedUrl = fbStorageResult.getOrNull()
+                        } else {
+                            val fbMsg = fbStorageResult.exceptionOrNull()?.localizedMessage
+                            failureDetail = listOfNotNull(
+                                failureDetail?.takeIf { it.isNotBlank() && !it.contains("SUPABASE_API_KEY", ignoreCase = true) },
+                                fbMsg?.takeIf { it.isNotBlank() }
+                            ).firstOrNull()
+                                ?: failureDetail
+                                ?: "Media upload failed. Please check internet and retry."
+                        }
+                    }
+                    return resolvedUrl to failureDetail
+                }
+
+                // Stage 2: Upload Media File(s) (Videos: 42% -> 90% | Photos: 8% -> 90%)
+                val uploadStart = if (isVideo) 0.42f else 0.08f
+                val hasLowResUpload = isVideo && dataSaverVideoFile != null && dataSaverVideoFile!!.exists()
+                val primaryUploadEnd = if (hasLowResUpload) 0.78f else 0.90f
                 uploadStatusMessage.value = when {
                     isStory && isVideo -> "Uploading story video..."
                     isStory -> "Uploading story photo..."
@@ -2574,65 +2717,34 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     else -> "Uploading photo..."
                 }
 
-                var uploadResult: UploadResult? = null
-                supabaseRepository.uploadFileFlow(
-                    file = targetFile,
-                    filename = filename,
-                    contentType = contentType
-                ).collect { transferState ->
-                    when (transferState) {
-                        is UploadTransferState.Progress -> {
-                            b2UploadProgress.value = (uploadStart + (transferState.fraction * uploadRange))
-                                .coerceIn(uploadStart, 0.90f)
-                        }
-                        is UploadTransferState.Completed -> {
-                            uploadResult = transferState.result
-                        }
-                    }
-                }
+                val (confirmedMediaUrl, storageFailureDetail) = uploadSingleMediaFile(
+                    fileToSend = targetFile,
+                    remoteName = filename,
+                    progressStart = uploadStart,
+                    progressEnd = primaryUploadEnd
+                )
 
-                var finalUrl = uploadResult?.takeIf { it.isSuccess && !it.fileUrl.isNullOrBlank() }?.fileUrl
-                var storageFailureDetail = uploadResult?.errorMessage
-
-                // Automatic Firebase Storage fallback if Supabase/Worker upload failed
-                if (finalUrl.isNullOrBlank()) {
-                    android.util.Log.w(
-                        "YouSnapViewModel",
-                        "Primary media upload failed (${storageFailureDetail ?: "unknown"}); attempting Firebase Storage fallback..."
-                    )
-                    uploadStatusMessage.value = "Uploading via cloud backup..."
-                    b2UploadProgress.value = uploadStart
-                    val fbStorageResult = uploadMediaFileToFirebaseStorage(
-                        file = targetFile,
-                        uid = verifiedAuthUid,
-                        filename = filename,
-                        contentType = contentType,
-                        isVideo = isVideo,
-                        isStory = isStory,
-                        onProgress = { frac ->
-                            b2UploadProgress.value = (uploadStart + (frac * uploadRange))
-                                .coerceIn(uploadStart, 0.90f)
-                        }
-                    )
-                    if (fbStorageResult.isSuccess) {
-                        finalUrl = fbStorageResult.getOrNull()
-                    } else {
-                        val fbMsg = fbStorageResult.exceptionOrNull()?.localizedMessage
-                        storageFailureDetail = listOfNotNull(
-                            storageFailureDetail?.takeIf { it.isNotBlank() && !it.contains("SUPABASE_API_KEY", ignoreCase = true) },
-                            fbMsg?.takeIf { it.isNotBlank() }
-                        ).firstOrNull()
-                            ?: storageFailureDetail
-                            ?: "Media upload failed. Please check internet and retry."
-                    }
-                }
-
-                val confirmedMediaUrl = finalUrl
                 if (confirmedMediaUrl.isNullOrBlank()) {
                     uploadErrorMessage.value = storageFailureDetail ?: "Media upload failed. Please check internet and retry."
                     isB2Uploading.value = false
                     b2UploadProgress.value = 0f
                     return@launch
+                }
+
+                var confirmed360pUrl = ""
+                if (hasLowResUpload && dataSaverVideoFile != null) {
+                    val (lowResUrl, lowResErr) = uploadSingleMediaFile(
+                        fileToSend = dataSaverVideoFile!!,
+                        remoteName = filename360p,
+                        progressStart = primaryUploadEnd,
+                        progressEnd = 0.90f
+                    )
+                    if (!lowResUrl.isNullOrBlank()) {
+                        confirmed360pUrl = lowResUrl
+                        recentlyUploadedUrls[lowResUrl] = System.currentTimeMillis()
+                    } else {
+                        android.util.Log.w("YouSnapViewModel", "Optional 360p upload notice: ${lowResErr ?: "skipped"}")
+                    }
                 }
 
                 recentlyUploadedUrls[confirmedMediaUrl] = System.currentTimeMillis()
@@ -2673,36 +2785,40 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 val storyExpiresAtTimestamp = com.google.firebase.Timestamp(java.util.Date(storyExpiresAtMillis))
 
                 fun buildFirestorePayload(docId: String, shareUrl: String): Map<String, Any> = when {
-                    isStory -> mapOf(
-                        "storyId" to timestamp.toString(),
-                        "firestoreDocId" to docId,
-                        "userId" to creatorUid,
-                        "creatorUid" to creatorUid,
-                        "username" to ownerUsername,
-                        "ownerUsername" to ownerUsername,
-                        "ownerName" to displayName,
-                        "ownerAvatar" to creatorAvatar,
-                        "name" to displayName,
-                        "creatorAvatar" to creatorAvatar,
-                        "photoURL" to creatorAvatar,
-                        "mediaUrl" to confirmedMediaUrl,
-                        "mediaType" to if (isVideo) "video" else "image",
-                        "caption" to caption,
-                        "timestamp" to timestamp,
-                        "viewerIds" to emptyList<String>(),
-                        "viewsCount" to 0,
-                        "likes" to emptyList<String>(),
-                        "bgGradientStart" to gradientStart,
-                        "bgGradientEnd" to gradientEnd,
-                        "status" to "Active",
-                        "isBanned" to false,
-                        "isSuspended" to false,
-                        "isBlocked" to false,
-                        "isViral" to false,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "expiresAt" to storyExpiresAtTimestamp,
-                        "expiresAtMillis" to storyExpiresAtMillis
-                    )
+                    isStory -> buildMap {
+                        put("storyId", timestamp.toString())
+                        put("firestoreDocId", docId)
+                        put("userId", creatorUid)
+                        put("creatorUid", creatorUid)
+                        put("username", ownerUsername)
+                        put("ownerUsername", ownerUsername)
+                        put("ownerName", displayName)
+                        put("ownerAvatar", creatorAvatar)
+                        put("name", displayName)
+                        put("creatorAvatar", creatorAvatar)
+                        put("photoURL", creatorAvatar)
+                        put("mediaUrl", confirmedMediaUrl)
+                        if (confirmed360pUrl.isNotBlank()) {
+                            put("mediaUrl360p", confirmed360pUrl)
+                            put("lowQualityMediaUrl", confirmed360pUrl)
+                        }
+                        put("mediaType", if (isVideo) "video" else "image")
+                        put("caption", caption)
+                        put("timestamp", timestamp)
+                        put("viewerIds", emptyList<String>())
+                        put("viewsCount", 0)
+                        put("likes", emptyList<String>())
+                        put("bgGradientStart", gradientStart)
+                        put("bgGradientEnd", gradientEnd)
+                        put("status", "Active")
+                        put("isBanned", false)
+                        put("isSuspended", false)
+                        put("isBlocked", false)
+                        put("isViral", false)
+                        put("createdAt", FieldValue.serverTimestamp())
+                        put("expiresAt", storyExpiresAtTimestamp)
+                        put("expiresAtMillis", storyExpiresAtMillis)
+                    }
                     !isVideo -> mapOf(
                         "id" to timestamp.toString(),
                         "firestoreDocId" to docId,
@@ -2733,39 +2849,43 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         "isViral" to false,
                         "createdAt" to FieldValue.serverTimestamp()
                     )
-                    else -> mapOf(
-                        "id" to timestamp.toString(),
-                        "reelIntId" to timestamp.toInt(),
-                        "firestoreDocId" to docId,
-                        "shareLink" to shareUrl,
-                        "type" to "reel",
-                        "userId" to creatorUid,
-                        "creatorUid" to creatorUid,
-                        "username" to ownerUsername,
-                        "name" to displayName,
-                        "creatorAvatar" to creatorAvatar,
-                        "photoURL" to creatorAvatar,
-                        "mediaUrl" to confirmedMediaUrl,
-                        "thumbnailUrl" to "",
-                        "audioTitle" to resolvedAudioTitle,
-                        "category" to resolvedCategory,
-                        "caption" to caption,
-                        "timestamp" to timestamp,
-                        "likesCount" to 0,
-                        "commentsCount" to 0,
-                        "sharesCount" to 0,
-                        "viewsCount" to 0,
-                        "viewedBy" to emptyList<String>(),
-                        "likedBy" to emptyList<String>(),
-                        "bgGradientStart" to gradientStart,
-                        "bgGradientEnd" to gradientEnd,
-                        "status" to "Active",
-                        "isBanned" to false,
-                        "isSuspended" to false,
-                        "isBlocked" to false,
-                        "isViral" to false,
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
+                    else -> buildMap {
+                        put("id", timestamp.toString())
+                        put("reelIntId", timestamp.toInt())
+                        put("firestoreDocId", docId)
+                        put("shareLink", shareUrl)
+                        put("type", "reel")
+                        put("userId", creatorUid)
+                        put("creatorUid", creatorUid)
+                        put("username", ownerUsername)
+                        put("name", displayName)
+                        put("creatorAvatar", creatorAvatar)
+                        put("photoURL", creatorAvatar)
+                        put("mediaUrl", confirmedMediaUrl)
+                        if (confirmed360pUrl.isNotBlank()) {
+                            put("mediaUrl360p", confirmed360pUrl)
+                            put("lowQualityMediaUrl", confirmed360pUrl)
+                        }
+                        put("thumbnailUrl", "")
+                        put("audioTitle", resolvedAudioTitle)
+                        put("category", resolvedCategory)
+                        put("caption", caption)
+                        put("timestamp", timestamp)
+                        put("likesCount", 0)
+                        put("commentsCount", 0)
+                        put("sharesCount", 0)
+                        put("viewsCount", 0)
+                        put("viewedBy", emptyList<String>())
+                        put("likedBy", emptyList<String>())
+                        put("bgGradientStart", gradientStart)
+                        put("bgGradientEnd", gradientEnd)
+                        put("status", "Active")
+                        put("isBanned", false)
+                        put("isSuspended", false)
+                        put("isBlocked", false)
+                        put("isViral", false)
+                        put("createdAt", FieldValue.serverTimestamp())
+                    }
                 }
 
                 val syncOutcome = syncDocumentToFirestoreDetailed(
@@ -2776,6 +2896,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
                 if (!syncOutcome.synced) {
                     recentlyUploadedUrls.remove(confirmedMediaUrl)
+                    if (confirmed360pUrl.isNotBlank()) recentlyUploadedUrls.remove(confirmed360pUrl)
                     uploadErrorMessage.value = syncOutcome.errorDetail
                         ?: "Upload failed while saving post to database. Please check your connection and try again."
                     isB2Uploading.value = false
@@ -2795,6 +2916,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         ownerName = displayName,
                         ownerAvatar = creatorAvatar,
                         mediaUrl = confirmedMediaUrl,
+                        mediaUrl360p = confirmed360pUrl,
                         mediaType = if (isVideo) "video" else "image",
                         caption = caption,
                         bgGradientStart = gradientStart,
@@ -2843,6 +2965,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         creatorProfilePic = creatorAvatar,
                         creatorUid = creatorUid,
                         mediaUrl = confirmedMediaUrl,
+                        mediaUrl360p = confirmed360pUrl,
                         thumbnailUrl = localThumbPath,
                         caption = caption,
                         audioTitle = resolvedAudioTitle,
@@ -2878,6 +3001,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 b2UploadProgress.value = 0f
             } finally {
                 try { fileToUpload?.delete() } catch (_: Exception) {}
+                try { dataSaverVideoFile?.delete() } catch (_: Exception) {}
             }
         }
     }
@@ -3182,6 +3306,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         return listOfNotNull(
             doc.getString("imageUrl"),
             doc.getString("mediaUrl"),
+            doc.getString("mediaUrl360p"),
+            doc.getString("lowQualityMediaUrl"),
             doc.getString("videoUrl"),
             doc.getString("thumbnailUrl")
         ).map { it.trim() }.filter { it.isNotBlank() }
@@ -3513,10 +3639,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                     activeScreen !is Screen.PinLock
                                 if (!preserveLocalPin && !myDoc.metadata.isFromCache) {
                                     if (requiresSecurityPinForProfile(resolvedProfile)) {
-                                        if (!isPinUnlockedForSession && isInAuthenticatedContent) {
-                                            clearAndNavigateTo(Screen.PinLock)
+                                        if (isPinUnlockPendingForUid(myUid)) {
+                                            if (!isPinUnlockedForSession && isInAuthenticatedContent) {
+                                                clearAndNavigateTo(Screen.PinLock)
+                                            }
+                                        } else {
+                                            isPinUnlockedForSession = true
+                                            if (activeScreen is Screen.PinLock) {
+                                                clearAndNavigateTo(Screen.Home)
+                                            }
                                         }
                                     } else {
+                                        setPinUnlockPendingForUid(myUid, false)
                                         isPinUnlockedForSession = true
                                         if (activeScreen is Screen.PinLock) {
                                             clearAndNavigateTo(Screen.Home)
@@ -3746,6 +3880,12 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             val viral = FeedRankingAlgorithm.extractViralMetadata(doc)
+            val rawLowUrl = doc.getString("mediaUrl360p")
+                ?: doc.getString("lowQualityMediaUrl")
+                ?: story.mediaUrl360p
+            val fixedLowUrl = rawLowUrl.takeIf { it.isNotBlank() }?.let {
+                com.example.data.CdnConfig.getFullMediaUrl(it)
+            }.orEmpty()
             normalizeStoryMedia(
                 story.copy(
                     userId = ownerUid,
@@ -3754,6 +3894,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     ownerName = liveOwnerName,
                     ownerAvatar = liveOwnerAvatar,
                     mediaUrl = fixedUrl,
+                    mediaUrl360p = fixedLowUrl,
                     firestoreDocId = doc.id,
                     isViral = viral.isViral,
                     viralDurationDays = viral.viralDurationDays,
@@ -4129,6 +4270,13 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             val viral = FeedRankingAlgorithm.extractViralMetadata(doc)
             val createdAtMs = FeedRankingAlgorithm.extractCreatedAtMillis(doc, ts)
 
+            val rawLowUrl = doc.getString("mediaUrl360p")
+                ?: doc.getString("lowQualityMediaUrl")
+                ?: ""
+            val fixedLowUrl = rawLowUrl.takeIf { it.isNotBlank() }?.let {
+                com.example.data.CdnConfig.getFullMediaUrl(it)
+            }.orEmpty()
+
             ReelEntity(
                 id = reelId,
                 creatorName = display,
@@ -4136,6 +4284,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 creatorProfilePic = avatar,
                 creatorUid = creatorUid,
                 mediaUrl = fixedUrl,
+                mediaUrl360p = fixedLowUrl,
                 thumbnailUrl = doc.getString("thumbnailUrl").orEmpty().ifBlank { existingThumbByUrl[fixedUrl] ?: "" },
                 caption = doc.getString("caption") ?: doc.getString("title") ?: "",
                 audioTitle = audioTitle,
@@ -5156,6 +5305,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     try { File(reel.mediaUrl.removePrefix("file://")).delete() } catch (_: Exception) {}
                 }
             }
+            if (reel.mediaUrl360p.isNotBlank()) {
+                markUrlDeleted(reel.mediaUrl360p)
+            }
             if (reel.thumbnailUrl.isNotBlank()) {
                 if (reel.thumbnailUrl.startsWith("/") || reel.thumbnailUrl.startsWith("file:", ignoreCase = true)) {
                     try { File(reel.thumbnailUrl.removePrefix("file://")).delete() } catch (_: Exception) {}
@@ -5183,6 +5335,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             // 2. Discover & delete from BOTH Firestore "reels" and "videos" collections + Room DB
             val mediaUrlsToDelete = mutableListOf<String>()
             if (reel.mediaUrl.isNotBlank()) mediaUrlsToDelete.add(reel.mediaUrl)
+            if (reel.mediaUrl360p.isNotBlank()) mediaUrlsToDelete.add(reel.mediaUrl360p)
             if (reel.thumbnailUrl.isNotBlank()) mediaUrlsToDelete.add(reel.thumbnailUrl)
             var firestoreErrorMsg: String? = null
 
@@ -6534,6 +6687,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 if (story.mediaUrl.isNotBlank()) {
                     markUrlDeleted(story.mediaUrl)
                 }
+                if (story.mediaUrl360p.isNotBlank()) {
+                    markUrlDeleted(story.mediaUrl360p)
+                }
             }
             allStories.value = allStories.value.filterNot(::matchesTargetStory)
             if (currentStory != null) {
@@ -6543,7 +6699,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             recalculateCreatorStats()
 
             // 2. Discover & delete only this owner's documents from Firestore "stories" collection
-            val mediaUrlsToDelete = storiesToDelete.map { it.mediaUrl }.filter { it.isNotBlank() }.toMutableList()
+            val mediaUrlsToDelete = storiesToDelete
+                .flatMap { listOf(it.mediaUrl, it.mediaUrl360p) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .toMutableList()
             var firestoreErrorMsg: String? = null
 
             withContext(Dispatchers.IO) {
@@ -6666,10 +6826,14 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         captionsToggle.value = newVal
         _settingsState.value = _settingsState.value.copy(captionsEnabled = newVal)
     }
+    fun setDataSaverEnabled(enabled: Boolean) {
+        dataSaverMode.value = enabled
+        _settingsState.value = _settingsState.value.copy(dataSaver = enabled)
+        prefs.edit().putBoolean("data_saver_enabled", enabled).apply()
+    }
+
     fun toggleDataSaver() {
-        val newVal = !dataSaverMode.value
-        dataSaverMode.value = newVal
-        _settingsState.value = _settingsState.value.copy(dataSaver = newVal)
+        setDataSaverEnabled(!dataSaverMode.value)
     }
     fun toggleHapticFeedback() {
         val newVal = !hapticFeedbackFlow.value
@@ -9708,6 +9872,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val effectiveEnabled = isEnabled && hashedPin.isNotBlank()
         val uid = auth.currentUser?.uid ?: activeUserUid()
         isPinUnlockedForSession = true
+        setPinUnlockPendingForUid(uid, false)
         _settingsState.value = _settingsState.value.copy(appPin = hashedPin, isPinEnabled = effectiveEnabled)
         val updatedProfile = _profileState.value.copy(appPin = hashedPin, isPinEnabled = effectiveEnabled)
         _profileState.value = updatedProfile
@@ -9759,6 +9924,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val matched = SecurityUtils.verifyPin(cleanEntered, storedPin)
         if (matched) {
             isPinUnlockedForSession = true
+            setPinUnlockPendingForUid(activeUserUid(), false)
             if (!SecurityUtils.isHashedPin(storedPin)) {
                 setAppPin(cleanEntered, true)
             }
@@ -9767,15 +9933,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun navigateAfterAuthentication() {
-        if (requiresSecurityPinForProfile() && !isPinUnlockedForSession) {
+        val uid = activeUserUid()
+        if (requiresSecurityPinForProfile() && isPinUnlockPendingForUid(uid) && !isPinUnlockedForSession) {
             clearAndNavigateTo(Screen.PinLock)
         } else {
+            setPinUnlockPendingForUid(uid, false)
             isPinUnlockedForSession = true
             clearAndNavigateTo(Screen.Home)
         }
     }
 
     fun unlockPinAndContinue() {
+        setPinUnlockPendingForUid(activeUserUid(), false)
         isPinUnlockedForSession = true
         clearAndNavigateTo(Screen.Home)
     }
@@ -9887,6 +10056,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                     claimUsernameIndex(uid, uniqueUsername, normalizedEmail)
                                 }
                                 isAccountCreationInProgress = false
+                                setPinUnlockPendingForUid(uid, false)
                                 isPinUnlockedForSession = true
                                 prefs.edit().remove("pending_logout_signout").apply()
                                 registerResolvedUser(uid, uniqueInitialProfile)
@@ -9992,7 +10162,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
                         val finishLoginState = {
                             isAccountCreationInProgress = false
-                            isPinUnlockedForSession = !requiresSecurityPinForProfile(resolvedProfile)
+                            val needsPinUnlock = requiresSecurityPinForProfile(resolvedProfile)
+                            setPinUnlockPendingForUid(uid, needsPinUnlock)
+                            isPinUnlockedForSession = !needsPinUnlock
                             prefs.edit().remove("pending_logout_signout").apply()
                             registerResolvedUser(uid, resolvedProfile, doc.getBoolean("isPrivateAccount"))
                             usersByUid.value = userProfileByUidMap.toMap()
@@ -10210,7 +10382,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         appPin = if (resolvedProfile.isPinEnabled && resolvedProfile.appPin.isNotBlank()) resolvedProfile.appPin else "",
                         isPinEnabled = resolvedProfile.isPinEnabled && resolvedProfile.appPin.isNotBlank()
                     )
-                    isPinUnlockedForSession = !requiresSecurityPinForProfile(activeProfile)
+                    val needsPinUnlock = requiresSecurityPinForProfile(activeProfile)
+                    setPinUnlockPendingForUid(uid, needsPinUnlock)
+                    isPinUnlockedForSession = !needsPinUnlock
                     _profileState.value = activeProfile
                     _settingsState.value = _settingsState.value.copy(
                         appPin = activeProfile.appPin,
@@ -10399,6 +10573,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             obj.put("creatorProfilePic", reel.creatorProfilePic)
             obj.put("creatorUid", reel.creatorUid)
             obj.put("mediaUrl", reel.mediaUrl)
+            if (reel.mediaUrl360p.isNotBlank()) {
+                obj.put("mediaUrl360p", reel.mediaUrl360p)
+            }
             obj.put("thumbnailUrl", reel.thumbnailUrl)
             obj.put("caption", reel.caption)
             obj.put("audioTitle", reel.audioTitle)
@@ -10437,6 +10614,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     creatorProfilePic = obj.optString("creatorProfilePic", ""),
                     creatorUid = obj.optString("creatorUid", ""),
                     mediaUrl = obj.optString("mediaUrl", ""),
+                    mediaUrl360p = obj.optString("mediaUrl360p", ""),
                     thumbnailUrl = obj.optString("thumbnailUrl", ""),
                     caption = obj.optString("caption", ""),
                     audioTitle = obj.optString("audioTitle", "Original Audio"),
@@ -10592,6 +10770,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             obj.put("ownerName", story.ownerName)
             obj.put("ownerAvatar", story.ownerAvatar)
             obj.put("mediaUrl", story.mediaUrl)
+            if (story.mediaUrl360p.isNotBlank()) {
+                obj.put("mediaUrl360p", story.mediaUrl360p)
+            }
             obj.put("mediaType", story.mediaType)
             obj.put("caption", story.caption)
             obj.put("bgGradientStart", story.bgGradientStart)
@@ -10627,6 +10808,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     ownerName = obj.optString("ownerName", ""),
                     ownerAvatar = obj.optString("ownerAvatar", ""),
                     mediaUrl = obj.optString("mediaUrl", ""),
+                    mediaUrl360p = obj.optString("mediaUrl360p", ""),
                     mediaType = obj.optString("mediaType", "image"),
                     caption = obj.optString("caption", ""),
                     bgGradientStart = obj.optString("bgGradientStart", "#E59424"),
@@ -10668,6 +10850,7 @@ data class StoryModel(
     val viewsCount: Int = 0,
     val likes: List<String> = emptyList(),
     val mediaUrl: String = "",
+    val mediaUrl360p: String = "",
     val mediaType: String = "",
     val caption: String = "",
     val bgGradientStart: String = "",

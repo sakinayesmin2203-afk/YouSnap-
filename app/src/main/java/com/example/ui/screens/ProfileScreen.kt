@@ -682,6 +682,7 @@ fun ProfileScreen(
                         .background(Color.Black)
                 ) {
                     var showPreviewComments by remember { mutableStateOf(false) }
+                    val dataSaverEnabled by viewModel.dataSaverMode.collectAsState()
 
                     ReelItem(
                         reel = activePreviewReel,
@@ -706,7 +707,8 @@ fun ProfileScreen(
                             }
                             viewModel.incrementReelShares(activePreviewReel)
                         },
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.fillMaxSize(),
+                        dataSaverMode = dataSaverEnabled
                     )
 
                     // Top-end action buttons (Delete if owner + Close)

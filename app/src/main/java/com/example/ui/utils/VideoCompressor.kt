@@ -43,32 +43,81 @@ sealed class CompressionState {
 
 object VideoCompressor {
 
-    private const val DEFAULT_MAX_SHORT_SIDE_PX = 480
-    private const val DEFAULT_TARGET_VIDEO_BITRATE_BPS = 1_200_000 // ~1.2 Mbps for crisp 480p mobile video
-    private const val SKIP_COMPRESSION_MAX_BYTES = 2_500_000L // 2.5 MB threshold if already <= 480p
+    const val STANDARD_MAX_SHORT_SIDE_PX = 480
+    const val STANDARD_TARGET_VIDEO_BITRATE_BPS = 1_200_000 // ~1.2 Mbps for crisp 480p mobile video
+    const val DATA_SAVER_MAX_SHORT_SIDE_PX = 360
+    const val DATA_SAVER_TARGET_VIDEO_BITRATE_BPS = 550_000 // ~550 Kbps (>50% data reduction vs 480p)
+
+    private const val DEFAULT_MAX_SHORT_SIDE_PX = STANDARD_MAX_SHORT_SIDE_PX
+    private const val DEFAULT_TARGET_VIDEO_BITRATE_BPS = STANDARD_TARGET_VIDEO_BITRATE_BPS
+    private const val SKIP_COMPRESSION_MAX_BYTES = 2_500_000L // 2.5 MB threshold if already <= target resolution & bitrate
+
+    fun computeTargetDimensions(
+        effectiveWidth: Int,
+        effectiveHeight: Int,
+        maxShortSidePx: Int
+    ): Pair<Int, Int>? {
+        if (effectiveWidth <= 0 || effectiveHeight <= 0 || maxShortSidePx <= 0) return null
+        val shortSide = min(effectiveWidth, effectiveHeight)
+        if (shortSide <= maxShortSidePx) return null
+        val scale = maxShortSidePx.toFloat() / shortSide.toFloat()
+        val targetWidth = makeEven((effectiveWidth * scale).roundToInt().coerceAtLeast(2))
+        val targetHeight = makeEven((effectiveHeight * scale).roundToInt().coerceAtLeast(2))
+        return targetWidth to targetHeight
+    }
+
+    fun shouldSkipCompression(
+        sizeBytes: Long,
+        effectiveWidth: Int,
+        effectiveHeight: Int,
+        bitrateBps: Int,
+        maxShortSidePx: Int,
+        targetBitrateBps: Int
+    ): Boolean {
+        val shortSide = min(effectiveWidth, effectiveHeight)
+        return sizeBytes in 1L..SKIP_COMPRESSION_MAX_BYTES &&
+            shortSide in 1..maxShortSidePx &&
+            (bitrateBps <= 0 || bitrateBps <= targetBitrateBps)
+    }
+
+    fun selectPlaybackVideoUrl(
+        standardUrl: String,
+        lowQualityUrl: String,
+        dataSaverEnabled: Boolean
+    ): String {
+        val cleanStandard = standardUrl.trim()
+        val cleanLow = lowQualityUrl.trim()
+        return if (dataSaverEnabled && cleanLow.isNotBlank()) cleanLow else cleanStandard
+    }
 
     /**
      * Compresses large videos using AndroidX Media3 Transformer while preserving visual quality
      * and emitting live compression progress (0.0f..1.0f) via Kotlin Flow.
+     * Never upscales videos whose original short side is already <= maxShortSidePx.
      */
     @OptIn(UnstableApi::class)
     fun compressVideoFlow(
         context: Context,
         inputUri: Uri,
         maxShortSidePx: Int = DEFAULT_MAX_SHORT_SIDE_PX,
-        targetBitrateBps: Int = DEFAULT_TARGET_VIDEO_BITRATE_BPS
+        targetBitrateBps: Int = DEFAULT_TARGET_VIDEO_BITRATE_BPS,
+        fileTag: String = "${maxShortSidePx}p"
     ): Flow<CompressionState> = callbackFlow {
         val appContext = context.applicationContext
-        val outputFile = File(appContext.cacheDir, "compressed_${System.currentTimeMillis()}.mp4")
+        val outputFile = File(appContext.cacheDir, "compressed_${fileTag}_${System.currentTimeMillis()}.mp4")
         val mainHandler = Handler(Looper.getMainLooper())
 
         val videoMeta = withContext(Dispatchers.IO) { inspectVideo(appContext, inputUri) }
         val originalSize = videoMeta.sizeBytes
 
-        // Fast-path only if the file is already compact (<= 2.5 MB) and resolution <= 480p
-        val alreadyCompact = originalSize in 1L..SKIP_COMPRESSION_MAX_BYTES &&
-            videoMeta.shortSide in 1..maxShortSidePx &&
-            (videoMeta.bitrate <= 0 || videoMeta.bitrate <= targetBitrateBps)
+        val alreadyCompact = shouldSkipCompression(
+            sizeBytes = originalSize,
+            effectiveWidth = videoMeta.effectiveWidth,
+            effectiveHeight = videoMeta.effectiveHeight,
+            bitrateBps = videoMeta.bitrate,
+            maxShortSidePx = maxShortSidePx,
+            targetBitrateBps = targetBitrateBps
+        )
 
         if (alreadyCompact) {
             val copiedFile = withContext(Dispatchers.IO) {
@@ -89,12 +138,13 @@ object VideoCompressor {
             }
         }
 
-        // Build resolution scaling effect (keep aspect ratio, downscale only if larger than 480p)
+        // Build resolution scaling effect (keep aspect ratio, downscale only if larger than maxShortSidePx; never upscale)
         val videoEffects = mutableListOf<Effect>()
-        if (videoMeta.effectiveWidth > 0 && videoMeta.effectiveHeight > 0 && videoMeta.shortSide > maxShortSidePx) {
-            val scale = maxShortSidePx.toFloat() / videoMeta.shortSide.toFloat()
-            val targetWidth = makeEven((videoMeta.effectiveWidth * scale).roundToInt().coerceAtLeast(2))
-            val targetHeight = makeEven((videoMeta.effectiveHeight * scale).roundToInt().coerceAtLeast(2))
+        computeTargetDimensions(
+            effectiveWidth = videoMeta.effectiveWidth,
+            effectiveHeight = videoMeta.effectiveHeight,
+            maxShortSidePx = maxShortSidePx
+        )?.let { (targetWidth, targetHeight) ->
             videoEffects.add(
                 Presentation.createForWidthAndHeight(
                     targetWidth,
@@ -102,11 +152,6 @@ object VideoCompressor {
                     Presentation.LAYOUT_SCALE_TO_FIT
                 )
             )
-        } else {
-            // Ensure at most 480p height when metadata dimensions are unavailable
-            if (videoMeta.shortSide == 0) {
-                videoEffects.add(Presentation.createForHeight(maxShortSidePx))
-            }
         }
 
         val effectiveBitrate = if (videoMeta.bitrate in 1 until targetBitrateBps) {

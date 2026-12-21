@@ -16,7 +16,7 @@ import kotlinx.coroutines.launch
 
 @Database(
     entities = [ProfileEntity::class, SettingsEntity::class, ReelEntity::class, CommentEntity::class],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class YouSnapDatabase : RoomDatabase() {
@@ -24,6 +24,12 @@ abstract class YouSnapDatabase : RoomDatabase() {
     abstract fun youSnapDao(): YouSnapDao
 
     companion object {
+        private val MIGRATION_11_12 = object : androidx.room.migration.Migration(11, 12) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE reels_table ADD COLUMN mediaUrl360p TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         @Volatile
         private var INSTANCE: YouSnapDatabase? = null
 
@@ -34,6 +40,7 @@ abstract class YouSnapDatabase : RoomDatabase() {
                     YouSnapDatabase::class.java,
                     "yousnap_database"
                 )
+                .addMigrations(MIGRATION_11_12)
                 .addCallback(DatabaseCallback())
                 .fallbackToDestructiveMigration()
                 .build()

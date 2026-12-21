@@ -12,9 +12,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.example.ui.utils.VideoCompressor
 import kotlinx.coroutines.delay
 
 @OptIn(UnstableApi::class)
@@ -22,6 +25,8 @@ import kotlinx.coroutines.delay
 fun CdnVideoPlayer(
     videoUrl: String,
     modifier: Modifier = Modifier,
+    lowQualityVideoUrl: String = "",
+    dataSaverMode: Boolean = false,
     autoPlay: Boolean = true,
     isLooping: Boolean = true,
     isMuted: Boolean = false,
@@ -40,6 +45,14 @@ fun CdnVideoPlayer(
     val currentOnProgressChanged by rememberUpdatedState(onProgressChanged)
     val currentOnVideoCompleted by rememberUpdatedState(onVideoCompleted)
 
+    val effectiveVideoUrl = remember(videoUrl, lowQualityVideoUrl, dataSaverMode) {
+        VideoCompressor.selectPlaybackVideoUrl(
+            standardUrl = videoUrl,
+            lowQualityUrl = lowQualityVideoUrl,
+            dataSaverEnabled = dataSaverMode
+        )
+    }
+
     val audioAttributes = remember {
         AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -47,19 +60,54 @@ fun CdnVideoPlayer(
             .build()
     }
 
-    val exoPlayer = remember(videoUrl) {
-        ExoPlayer.Builder(context).build().apply {
-            val mediaItem = MediaItem.fromUri(videoUrl)
-            setMediaItem(mediaItem)
-            repeatMode = if (isLooping) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
-            setAudioAttributes(audioAttributes, !isMuted)
-            volume = if (isMuted) 0f else 1f
-            prepare()
-            playWhenReady = autoPlay
+    val exoPlayer = remember(effectiveVideoUrl, dataSaverMode) {
+        val trackSelector = DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters().apply {
+                if (dataSaverMode) {
+                    // Cap adaptive streams to 360p (both portrait 360x640 and landscape 640x360) and ~600 Kbps
+                    setMaxVideoSize(640, 640)
+                    setMaxVideoBitrate(600_000)
+                } else {
+                    clearVideoSizeConstraints()
+                    setMaxVideoBitrate(Int.MAX_VALUE)
+                }
+            }.build()
         }
+        val loadControl = DefaultLoadControl.Builder()
+            .apply {
+                if (dataSaverMode) {
+                    // Minimal preload/autoplay buffer in Data Saver Mode (~3-6s, capped ~1.5 MB)
+                    setBufferDurationsMs(3_000, 6_000, 1_000, 2_000)
+                    setTargetBufferBytes(1_500_000)
+                    setPrioritizeTimeOverSizeThresholds(false)
+                } else {
+                    // Balanced standard buffer for smooth 480p playback
+                    setBufferDurationsMs(10_000, 20_000, 1_500, 3_000)
+                }
+            }
+            .build()
+
+        ExoPlayer.Builder(context)
+            .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
+            .build()
+            .apply {
+                val mediaItem = MediaItem.fromUri(effectiveVideoUrl)
+                setMediaItem(mediaItem)
+                repeatMode = if (isLooping) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+                setAudioAttributes(audioAttributes, !isMuted)
+                volume = if (isMuted) 0f else 1f
+                if (!dataSaverMode || autoPlay) {
+                    prepare()
+                }
+                playWhenReady = autoPlay
+            }
     }
 
-    LaunchedEffect(exoPlayer, autoPlay) {
+    LaunchedEffect(exoPlayer, autoPlay, dataSaverMode) {
+        if (autoPlay && exoPlayer.playbackState == Player.STATE_IDLE) {
+            exoPlayer.prepare()
+        }
         exoPlayer.playWhenReady = autoPlay
     }
 
