@@ -10026,16 +10026,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun handleGoogleSignInSuccess(
-        email: String,
-        name: String,
-        idToken: String?,
-        photoUrl: String,
-        onSuccess: () -> Unit,
-        onError: (String) -> Unit
-    ) {
-        val initialInputEmail = email.trim().lowercase()
-
+    fun prepareExternalGoogleSignIn() {
         pendingLogoutJob?.cancel()
         prefs.edit().remove("pending_logout_signout").apply()
         isManualLogoutInProgress = false
@@ -10044,7 +10035,51 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         isPasswordResetInProgress = false
         isAccountCreationInProgress = true
         _accountRestrictionState.value = AccountRestrictionState()
+    }
 
+    fun cancelExternalGoogleSignIn() {
+        isAccountCreationInProgress = false
+    }
+
+    fun handleFirebaseGoogleAuthResult(
+        signedInUser: com.google.firebase.auth.FirebaseUser,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        prepareExternalGoogleSignIn()
+        val uid = signedInUser.uid
+        val authEmail = signedInUser.email.orEmpty().trim()
+        val authDisplayName = signedInUser.displayName.orEmpty().trim()
+        val photoUrl = signedInUser.photoUrl?.toString().orEmpty()
+        if (uid.isBlank()) {
+            isAccountCreationInProgress = false
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                onError("Could not obtain your Firebase account ID. Please try again.")
+            }
+            return
+        }
+        completeGoogleFirebaseSignIn(
+            uid = uid,
+            initialInputEmail = authEmail.lowercase(),
+            requestedName = authDisplayName,
+            requestedPhotoUrl = photoUrl,
+            authEmail = authEmail,
+            authDisplayName = authDisplayName,
+            onSuccess = onSuccess,
+            onError = onError
+        )
+    }
+
+    private fun completeGoogleFirebaseSignIn(
+        uid: String,
+        initialInputEmail: String,
+        requestedName: String,
+        requestedPhotoUrl: String,
+        authEmail: String = "",
+        authDisplayName: String = "",
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
         fun dispatchSuccess() {
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 onSuccess()
@@ -10057,207 +10092,83 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
-        fun completeSignIn(
-            uid: String,
-            authEmail: String = "",
-            authDisplayName: String = ""
-        ) {
-            isPinUnlockedForSession = false
-            val normalizedEmail = authEmail.trim().lowercase().ifBlank { initialInputEmail }
-            val defaultUsername = normalizedEmail.substringBefore("@").lowercase()
-                .replace(Regex("[^a-z0-9_]"), "")
-                .ifEmpty { "user" }
-                .take(50)
-            val resolvedName = name.trim().ifBlank { authDisplayName.trim() }.ifBlank { defaultUsername }
-            val googleAuthPhotoUrl = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
-                photoURL = auth.currentUser?.photoUrl?.toString(),
-                profilePic = photoUrl,
-                avatar = null
+        isPinUnlockedForSession = false
+        val normalizedEmail = authEmail.trim().lowercase().ifBlank { initialInputEmail }
+        val defaultUsername = normalizedEmail.substringBefore("@").lowercase()
+            .replace(Regex("[^a-z0-9_]"), "")
+            .ifEmpty { "user" }
+            .take(50)
+        val resolvedName = requestedName.trim().ifBlank { authDisplayName.trim() }.ifBlank { defaultUsername }
+        val googleAuthPhotoUrl = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+            photoURL = auth.currentUser?.photoUrl?.toString(),
+            profilePic = requestedPhotoUrl,
+            avatar = null
+        )
+        val cachedProfile = loadProfileFromPrefs(uid, normalizedEmail)
+        val initialProfile = (cachedProfile ?: ProfileEntity(
+            id = uid.hashCode(),
+            name = resolvedName,
+            username = defaultUsername,
+            email = normalizedEmail,
+            profilePic = googleAuthPhotoUrl
+        )).let { base ->
+            val resolvedCachedPhoto = ProfilePhotoUtils.normalizeRemotePhotoUrl(base.profilePic)
+                .ifBlank { googleAuthPhotoUrl }
+            base.copy(
+                name = base.name.ifBlank { resolvedName },
+                username = base.username.ifBlank { defaultUsername },
+                email = base.email.ifBlank { normalizedEmail },
+                profilePic = resolvedCachedPhoto
             )
-            val cachedProfile = loadProfileFromPrefs(uid, normalizedEmail)
-            val initialProfile = (cachedProfile ?: ProfileEntity(
-                id = uid.hashCode(),
-                name = resolvedName,
-                username = defaultUsername,
-                email = normalizedEmail,
-                profilePic = googleAuthPhotoUrl
-            )).let { base ->
-                val resolvedCachedPhoto = ProfilePhotoUtils.normalizeRemotePhotoUrl(base.profilePic)
-                    .ifBlank { googleAuthPhotoUrl }
-                base.copy(
-                    name = base.name.ifBlank { resolvedName },
-                    username = base.username.ifBlank { defaultUsername },
-                    email = base.email.ifBlank { normalizedEmail },
-                    profilePic = resolvedCachedPhoto
-                )
-            }
+        }
 
-            try {
-                val userDocRef = db.collection("users").document(uid)
-                val handleUserDoc: (DocumentSnapshot) -> Unit = { doc ->
-                    if (!doc.exists()) {
-                        viewModelScope.launch {
-                            try {
-                                val uniqueUsername = resolveAvailableUsername(initialProfile.username, uid)
-                                val uniqueInitialProfile = initialProfile.copy(
-                                    username = uniqueUsername,
-                                    isPinEnabled = false,
-                                    appPin = "",
-                                    monetizationStatus = "Not Eligible"
-                                )
-                                val saved = withContext(Dispatchers.IO) {
-                                    val writeRes = withTimeoutOrNull(12_000L) {
-                                        awaitTask(userDocRef.set(buildUserDocMap(uniqueInitialProfile, uid), SetOptions.merge()))
-                                        true
-                                    }
-                                    if (writeRes != true) return@withContext false
-                                    withTimeoutOrNull(3_000L) {
-                                        claimUsernameIndex(uid, uniqueUsername, normalizedEmail)
-                                    }
+        try {
+            val userDocRef = db.collection("users").document(uid)
+            val handleUserDoc: (DocumentSnapshot) -> Unit = { doc ->
+                if (!doc.exists()) {
+                    viewModelScope.launch {
+                        try {
+                            val uniqueUsername = resolveAvailableUsername(initialProfile.username, uid)
+                            val uniqueInitialProfile = initialProfile.copy(
+                                username = uniqueUsername,
+                                isPinEnabled = false,
+                                appPin = "",
+                                monetizationStatus = "Not Eligible"
+                            )
+                            val saved = withContext(Dispatchers.IO) {
+                                val writeRes = withTimeoutOrNull(12_000L) {
+                                    awaitTask(userDocRef.set(buildUserDocMap(uniqueInitialProfile, uid), SetOptions.merge()))
                                     true
                                 }
-                                if (!saved) {
-                                    isAccountCreationInProgress = false
-                                    dispatchError("Timed out saving your Google profile to Firestore. Please check your internet connection and try again.")
-                                    return@launch
+                                if (writeRes != true) return@withContext false
+                                withTimeoutOrNull(3_000L) {
+                                    claimUsernameIndex(uid, uniqueUsername, normalizedEmail)
                                 }
-                                isAccountCreationInProgress = false
-                                hadSignedInFirebaseUser = true
-                                setPinUnlockPendingForUid(uid, false)
-                                isPinUnlockedForSession = true
-                                prefs.edit().remove("pending_logout_signout").apply()
-                                registerResolvedUser(uid, uniqueInitialProfile)
-                                usersByUid.value = userProfileByUidMap.toMap()
-                                _profileState.value = uniqueInitialProfile
-                                _settingsState.value = _settingsState.value.copy(appPin = "", isPinEnabled = false)
-                                myFollowersCount.value = uniqueInitialProfile.followersCount
-                                myFollowingCount.value = uniqueInitialProfile.followingCount
-                                monetizationStatus.value = normalizeMonetizationStatus(uniqueInitialProfile.monetizationStatus)
-                                saveProfileToPrefs(uniqueInitialProfile, uid)
-                                if (normalizedEmail.isNotBlank()) {
-                                    recordRegisteredGoogleEmail(normalizedEmail)
-                                }
-                                try { loadProfileVisitsFromPrefs() } catch (_: Throwable) {}
-                                try { recalculateCreatorStats() } catch (_: Throwable) {}
-                                try { startListeningToFollowing() } catch (_: Throwable) {}
-                                try { startListeningToNotifications() } catch (_: Throwable) {}
-                                try { startListeningToAccountStatus() } catch (_: Throwable) {}
-                                try { registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true) } catch (_: Throwable) {}
-                                try { startListeningToLoginSessions() } catch (_: Throwable) {}
-                                try { startListeningToMonetizationStatus() } catch (_: Throwable) {}
-                                try { syncFcmToken() } catch (_: Throwable) {}
-                                try { refreshHomeFeed() } catch (_: Throwable) {}
-                                dispatchSuccess()
-                            } catch (writeErr: Exception) {
-                                isAccountCreationInProgress = false
-                                android.util.Log.e("YouSnapViewModel", "Google Sign-In create user doc failed: ${writeErr.message}", writeErr)
-                                dispatchError("Failed to save your Google profile to Firestore: ${writeErr.localizedMessage ?: "Please try again."}")
+                                true
                             }
-                        }
-                    } else {
-                        latestMonetizationUserDoc = doc
-                        val remoteLink = doc.getString("profileLink").orEmpty()
-                        val expectedLink = DeepLinkHelper.buildProfileUrl(uid)
-                        profileLinkByUid[uid] = remoteLink.ifBlank { expectedLink }
-
-                        val remoteProfile = extractUserProfileFromDoc(doc)
-                        val existingRemotePhoto = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
-                            photoURL = doc.getString("photoURL"),
-                            profilePic = doc.getString("profilePic"),
-                            avatar = doc.getString("avatar")
-                        )
-                        val finalPhotoUrl = existingRemotePhoto.ifBlank { googleAuthPhotoUrl }
-
-                        val docPhotoUrl = ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("photoURL"))
-                        val docProfilePic = ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("profilePic"))
-                        val docAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("avatar"))
-                        val hasDirtyLocalAvatar =
-                            ProfilePhotoUtils.isLocalImageReference(doc.getString("photoURL")) ||
-                            ProfilePhotoUtils.isLocalImageReference(doc.getString("profilePic")) ||
-                            ProfilePhotoUtils.isLocalImageReference(doc.getString("avatar")) ||
-                            doc.getString("profilePic").equals("avatar_default", ignoreCase = true)
-
-                        val needsAvatarSync =
-                            (finalPhotoUrl.isNotBlank() && (docPhotoUrl != finalPhotoUrl || docProfilePic != finalPhotoUrl || docAvatar != finalPhotoUrl)) ||
-                            hasDirtyLocalAvatar
-
-                        val pendingSyncMap = mutableMapOf<String, Any>()
-                        if (doc.getString("uid").isNullOrBlank()) {
-                            pendingSyncMap["uid"] = uid
-                        }
-                        if (doc.getString("userId").isNullOrBlank()) {
-                            pendingSyncMap["userId"] = uid
-                        }
-                        if (doc.getString("email").isNullOrBlank() && normalizedEmail.isNotBlank()) {
-                            pendingSyncMap["email"] = normalizedEmail
-                        }
-                        if (remoteLink.isBlank()) {
-                            pendingSyncMap["profileLink"] = expectedLink
-                        }
-                        if (needsAvatarSync) {
-                            pendingSyncMap.putAll(ProfilePhotoUtils.buildAvatarFieldsMap(finalPhotoUrl))
-                        }
-
-                        val resolvedMonetization = resolveMonetizationStatusFromDocs(doc, latestMonetizationRequestDocs)
-                        val baseResolved = if (remoteProfile != null) {
-                            remoteProfile.copy(
-                                email = remoteProfile.email.ifBlank { normalizedEmail },
-                                profilePic = finalPhotoUrl,
-                                monetizationStatus = resolvedMonetization
-                            )
-                        } else {
-                            initialProfile.copy(
-                                profilePic = finalPhotoUrl,
-                                monetizationStatus = resolvedMonetization,
-                                isPinEnabled = false,
-                                appPin = ""
-                            )
-                        }
-                        val shouldMigratePin = baseResolved.appPin.isNotBlank() && !SecurityUtils.isHashedPin(baseResolved.appPin)
-                        val finalPinHash = if (shouldMigratePin) SecurityUtils.hashPin(baseResolved.appPin) else baseResolved.appPin
-                        if (shouldMigratePin) {
-                            pendingSyncMap["appPin"] = finalPinHash
-                            pendingSyncMap["isPinEnabled"] = baseResolved.isPinEnabled
-                            pendingSyncMap["pinEnabled"] = baseResolved.isPinEnabled
-                        }
-                        val resolvedProfile = baseResolved.copy(
-                            appPin = if (baseResolved.isPinEnabled && finalPinHash.isNotBlank()) finalPinHash else "",
-                            isPinEnabled = baseResolved.isPinEnabled && finalPinHash.isNotBlank()
-                        )
-                        val cleanLower = resolvedProfile.username.trim().lowercase()
-                        if (cleanLower.isNotBlank() && doc.getString("usernameLower").isNullOrBlank()) {
-                            pendingSyncMap["usernameLower"] = cleanLower
-                        }
-
-                        val finishLoginState = {
+                            if (!saved) {
+                                isAccountCreationInProgress = false
+                                dispatchError("Timed out saving your Google profile to Firestore. Please check your internet connection and try again.")
+                                return@launch
+                            }
                             isAccountCreationInProgress = false
                             hadSignedInFirebaseUser = true
-                            val needsPinUnlock = requiresSecurityPinForProfile(resolvedProfile)
-                            setPinUnlockPendingForUid(uid, needsPinUnlock)
-                            isPinUnlockedForSession = !needsPinUnlock
+                            setPinUnlockPendingForUid(uid, false)
+                            isPinUnlockedForSession = true
                             prefs.edit().remove("pending_logout_signout").apply()
-                            registerResolvedUser(uid, resolvedProfile, doc.getBoolean("isPrivateAccount"))
+                            registerResolvedUser(uid, uniqueInitialProfile)
                             usersByUid.value = userProfileByUidMap.toMap()
-                            _profileState.value = resolvedProfile
-                            _settingsState.value = _settingsState.value.copy(
-                                appPin = resolvedProfile.appPin,
-                                isPinEnabled = resolvedProfile.isPinEnabled
-                            )
-                            myFollowersCount.value = resolvedProfile.followersCount
-                            myFollowingCount.value = resolvedProfile.followingCount
-                            monetizationStatus.value = resolvedMonetization
-                            saveProfileToPrefs(resolvedProfile, uid)
+                            _profileState.value = uniqueInitialProfile
+                            _settingsState.value = _settingsState.value.copy(appPin = "", isPinEnabled = false)
+                            myFollowersCount.value = uniqueInitialProfile.followersCount
+                            myFollowingCount.value = uniqueInitialProfile.followingCount
+                            monetizationStatus.value = normalizeMonetizationStatus(uniqueInitialProfile.monetizationStatus)
+                            saveProfileToPrefs(uniqueInitialProfile, uid)
                             if (normalizedEmail.isNotBlank()) {
                                 recordRegisteredGoogleEmail(normalizedEmail)
                             }
-                            if (cleanLower.isNotBlank()) {
-                                viewModelScope.launch(Dispatchers.IO) {
-                                    claimUsernameIndex(uid, resolvedProfile.username.trim(), resolvedProfile.email)
-                                }
-                            }
                             try { loadProfileVisitsFromPrefs() } catch (_: Throwable) {}
                             try { recalculateCreatorStats() } catch (_: Throwable) {}
-                            try { reconcileContentWithUsers() } catch (_: Throwable) {}
                             try { startListeningToFollowing() } catch (_: Throwable) {}
                             try { startListeningToNotifications() } catch (_: Throwable) {}
                             try { startListeningToAccountStatus() } catch (_: Throwable) {}
@@ -10267,68 +10178,204 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             try { syncFcmToken() } catch (_: Throwable) {}
                             try { refreshHomeFeed() } catch (_: Throwable) {}
                             dispatchSuccess()
+                        } catch (writeErr: Exception) {
+                            isAccountCreationInProgress = false
+                            android.util.Log.e("YouSnapViewModel", "Google Sign-In create user doc failed: ${writeErr.message}", writeErr)
+                            dispatchError("Failed to save your Google profile to Firestore: ${writeErr.localizedMessage ?: "Please try again."}")
                         }
+                    }
+                } else {
+                    latestMonetizationUserDoc = doc
+                    val remoteLink = doc.getString("profileLink").orEmpty()
+                    val expectedLink = DeepLinkHelper.buildProfileUrl(uid)
+                    profileLinkByUid[uid] = remoteLink.ifBlank { expectedLink }
 
-                        if (pendingSyncMap.isNotEmpty()) {
-                            viewModelScope.launch {
-                                try {
-                                    withTimeoutOrNull(4_000L) {
-                                        awaitTask(userDocRef.set(pendingSyncMap, SetOptions.merge()))
-                                    }
-                                } catch (syncErr: Throwable) {
-                                    android.util.Log.w("YouSnapViewModel", "Google Sign-In metadata sync notice: ${syncErr.message}")
-                                }
-                                finishLoginState()
+                    val remoteProfile = extractUserProfileFromDoc(doc)
+                    val existingRemotePhoto = ProfilePhotoUtils.resolveAvatarFromFirestoreFields(
+                        photoURL = doc.getString("photoURL"),
+                        profilePic = doc.getString("profilePic"),
+                        avatar = doc.getString("avatar")
+                    )
+                    val finalPhotoUrl = existingRemotePhoto.ifBlank { googleAuthPhotoUrl }
+
+                    val docPhotoUrl = ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("photoURL"))
+                    val docProfilePic = ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("profilePic"))
+                    val docAvatar = ProfilePhotoUtils.normalizeRemotePhotoUrl(doc.getString("avatar"))
+                    val hasDirtyLocalAvatar =
+                        ProfilePhotoUtils.isLocalImageReference(doc.getString("photoURL")) ||
+                        ProfilePhotoUtils.isLocalImageReference(doc.getString("profilePic")) ||
+                        ProfilePhotoUtils.isLocalImageReference(doc.getString("avatar")) ||
+                        doc.getString("profilePic").equals("avatar_default", ignoreCase = true)
+
+                    val needsAvatarSync =
+                        (finalPhotoUrl.isNotBlank() && (docPhotoUrl != finalPhotoUrl || docProfilePic != finalPhotoUrl || docAvatar != finalPhotoUrl)) ||
+                        hasDirtyLocalAvatar
+
+                    val pendingSyncMap = mutableMapOf<String, Any>()
+                    if (doc.getString("uid").isNullOrBlank()) {
+                        pendingSyncMap["uid"] = uid
+                    }
+                    if (doc.getString("userId").isNullOrBlank()) {
+                        pendingSyncMap["userId"] = uid
+                    }
+                    if (doc.getString("email").isNullOrBlank() && normalizedEmail.isNotBlank()) {
+                        pendingSyncMap["email"] = normalizedEmail
+                    }
+                    if (remoteLink.isBlank()) {
+                        pendingSyncMap["profileLink"] = expectedLink
+                    }
+                    if (needsAvatarSync) {
+                        pendingSyncMap.putAll(ProfilePhotoUtils.buildAvatarFieldsMap(finalPhotoUrl))
+                    }
+
+                    val resolvedMonetization = resolveMonetizationStatusFromDocs(doc, latestMonetizationRequestDocs)
+                    val baseResolved = if (remoteProfile != null) {
+                        remoteProfile.copy(
+                            email = remoteProfile.email.ifBlank { normalizedEmail },
+                            profilePic = finalPhotoUrl,
+                            monetizationStatus = resolvedMonetization
+                        )
+                    } else {
+                        initialProfile.copy(
+                            profilePic = finalPhotoUrl,
+                            monetizationStatus = resolvedMonetization,
+                            isPinEnabled = false,
+                            appPin = ""
+                        )
+                    }
+                    val shouldMigratePin = baseResolved.appPin.isNotBlank() && !SecurityUtils.isHashedPin(baseResolved.appPin)
+                    val finalPinHash = if (shouldMigratePin) SecurityUtils.hashPin(baseResolved.appPin) else baseResolved.appPin
+                    if (shouldMigratePin) {
+                        pendingSyncMap["appPin"] = finalPinHash
+                        pendingSyncMap["isPinEnabled"] = baseResolved.isPinEnabled
+                        pendingSyncMap["pinEnabled"] = baseResolved.isPinEnabled
+                    }
+                    val resolvedProfile = baseResolved.copy(
+                        appPin = if (baseResolved.isPinEnabled && finalPinHash.isNotBlank()) finalPinHash else "",
+                        isPinEnabled = baseResolved.isPinEnabled && finalPinHash.isNotBlank()
+                    )
+                    val cleanLower = resolvedProfile.username.trim().lowercase()
+                    if (cleanLower.isNotBlank() && doc.getString("usernameLower").isNullOrBlank()) {
+                        pendingSyncMap["usernameLower"] = cleanLower
+                    }
+
+                    val finishLoginState = {
+                        isAccountCreationInProgress = false
+                        hadSignedInFirebaseUser = true
+                        val needsPinUnlock = requiresSecurityPinForProfile(resolvedProfile)
+                        setPinUnlockPendingForUid(uid, needsPinUnlock)
+                        isPinUnlockedForSession = !needsPinUnlock
+                        prefs.edit().remove("pending_logout_signout").apply()
+                        registerResolvedUser(uid, resolvedProfile, doc.getBoolean("isPrivateAccount"))
+                        usersByUid.value = userProfileByUidMap.toMap()
+                        _profileState.value = resolvedProfile
+                        _settingsState.value = _settingsState.value.copy(
+                            appPin = resolvedProfile.appPin,
+                            isPinEnabled = resolvedProfile.isPinEnabled
+                        )
+                        myFollowersCount.value = resolvedProfile.followersCount
+                        myFollowingCount.value = resolvedProfile.followingCount
+                        monetizationStatus.value = resolvedMonetization
+                        saveProfileToPrefs(resolvedProfile, uid)
+                        if (normalizedEmail.isNotBlank()) {
+                            recordRegisteredGoogleEmail(normalizedEmail)
+                        }
+                        if (cleanLower.isNotBlank()) {
+                            viewModelScope.launch(Dispatchers.IO) {
+                                claimUsernameIndex(uid, resolvedProfile.username.trim(), resolvedProfile.email)
                             }
-                        } else {
+                        }
+                        try { loadProfileVisitsFromPrefs() } catch (_: Throwable) {}
+                        try { recalculateCreatorStats() } catch (_: Throwable) {}
+                        try { reconcileContentWithUsers() } catch (_: Throwable) {}
+                        try { startListeningToFollowing() } catch (_: Throwable) {}
+                        try { startListeningToNotifications() } catch (_: Throwable) {}
+                        try { startListeningToAccountStatus() } catch (_: Throwable) {}
+                        try { registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true) } catch (_: Throwable) {}
+                        try { startListeningToLoginSessions() } catch (_: Throwable) {}
+                        try { startListeningToMonetizationStatus() } catch (_: Throwable) {}
+                        try { syncFcmToken() } catch (_: Throwable) {}
+                        try { refreshHomeFeed() } catch (_: Throwable) {}
+                        dispatchSuccess()
+                    }
+
+                    if (pendingSyncMap.isNotEmpty()) {
+                        viewModelScope.launch {
+                            try {
+                                withTimeoutOrNull(4_000L) {
+                                    awaitTask(userDocRef.set(pendingSyncMap, SetOptions.merge()))
+                                }
+                            } catch (syncErr: Throwable) {
+                                android.util.Log.w("YouSnapViewModel", "Google Sign-In metadata sync notice: ${syncErr.message}")
+                            }
                             finishLoginState()
                         }
+                    } else {
+                        finishLoginState()
                     }
                 }
-                viewModelScope.launch {
-                    try {
-                        var lastFirestoreError: Throwable? = null
-                        val doc = withTimeoutOrNull(8_000L) {
-                            try {
-                                awaitTask(userDocRef.get(Source.SERVER))
-                            } catch (err: Throwable) {
-                                lastFirestoreError = err
-                                null
-                            }
-                        } ?: withTimeoutOrNull(5_000L) {
-                            try {
-                                awaitTask(userDocRef.get())
-                            } catch (err: Throwable) {
-                                if (lastFirestoreError == null) lastFirestoreError = err
-                                null
-                            }
-                        } ?: withTimeoutOrNull(3_000L) {
-                            try {
-                                awaitTask(userDocRef.get(Source.CACHE))
-                            } catch (err: Throwable) {
-                                if (lastFirestoreError == null) lastFirestoreError = err
-                                null
-                            }
+            }
+            viewModelScope.launch {
+                try {
+                    var lastFirestoreError: Throwable? = null
+                    val doc = withTimeoutOrNull(8_000L) {
+                        try {
+                            awaitTask(userDocRef.get(Source.SERVER))
+                        } catch (err: Throwable) {
+                            lastFirestoreError = err
+                            null
                         }
+                    } ?: withTimeoutOrNull(5_000L) {
+                        try {
+                            awaitTask(userDocRef.get())
+                        } catch (err: Throwable) {
+                            if (lastFirestoreError == null) lastFirestoreError = err
+                            null
+                        }
+                    } ?: withTimeoutOrNull(3_000L) {
+                        try {
+                            awaitTask(userDocRef.get(Source.CACHE))
+                        } catch (err: Throwable) {
+                            if (lastFirestoreError == null) lastFirestoreError = err
+                            null
+                        }
+                    }
 
-                        if (doc != null) {
-                            handleUserDoc(doc)
-                        } else {
-                            isAccountCreationInProgress = false
-                            val detail = lastFirestoreError?.localizedMessage?.takeIf { it.isNotBlank() }
-                                ?: "Please check your internet connection and try again."
-                            dispatchError("Failed to connect to Firestore: $detail")
-                        }
-                    } catch (e: Throwable) {
+                    if (doc != null) {
+                        handleUserDoc(doc)
+                    } else {
                         isAccountCreationInProgress = false
-                        android.util.Log.e("YouSnapViewModel", "Google Sign-In Firestore fetch failed: ${e.message}", e)
-                        dispatchError("Failed to connect to Firestore: ${e.localizedMessage ?: "Please check your internet connection and try again."}")
+                        val detail = lastFirestoreError?.localizedMessage?.takeIf { it.isNotBlank() }
+                            ?: "Please check your internet connection and try again."
+                        dispatchError("Failed to connect to Firestore: $detail")
                     }
+                } catch (e: Throwable) {
+                    isAccountCreationInProgress = false
+                    android.util.Log.e("YouSnapViewModel", "Google Sign-In Firestore fetch failed: ${e.message}", e)
+                    dispatchError("Failed to connect to Firestore: ${e.localizedMessage ?: "Please check your internet connection and try again."}")
                 }
-            } catch (e: Throwable) {
-                isAccountCreationInProgress = false
-                android.util.Log.e("YouSnapViewModel", "Google Sign-In unexpected error: ${e.message}", e)
-                dispatchError("Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}")
+            }
+        } catch (e: Throwable) {
+            isAccountCreationInProgress = false
+            android.util.Log.e("YouSnapViewModel", "Google Sign-In unexpected error: ${e.message}", e)
+            dispatchError("Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}")
+        }
+    }
+
+    fun handleGoogleSignInSuccess(
+        email: String,
+        name: String,
+        idToken: String?,
+        photoUrl: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val initialInputEmail = email.trim().lowercase()
+        prepareExternalGoogleSignIn()
+
+        fun dispatchError(message: String) {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                onError(message)
             }
         }
 
@@ -10344,10 +10391,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             initialInputEmail.isNotBlank() && it.email.equals(initialInputEmail, ignoreCase = true)
                         }
                         if (existingUser != null && existingUser.uid.isNotBlank()) {
-                            completeSignIn(
+                            completeGoogleFirebaseSignIn(
                                 uid = existingUser.uid,
+                                initialInputEmail = initialInputEmail,
+                                requestedName = name,
+                                requestedPhotoUrl = photoUrl,
                                 authEmail = existingUser.email.orEmpty(),
-                                authDisplayName = existingUser.displayName.orEmpty()
+                                authDisplayName = existingUser.displayName.orEmpty(),
+                                onSuccess = onSuccess,
+                                onError = onError
                             )
                         } else {
                             isAccountCreationInProgress = false
@@ -10362,10 +10414,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         isAccountCreationInProgress = false
                         dispatchError("Could not obtain your Firebase account ID. Please try again.")
                     } else {
-                        completeSignIn(
+                        completeGoogleFirebaseSignIn(
                             uid = uid,
+                            initialInputEmail = initialInputEmail,
+                            requestedName = name,
+                            requestedPhotoUrl = photoUrl,
                             authEmail = signedInUser?.email.orEmpty(),
-                            authDisplayName = signedInUser?.displayName.orEmpty()
+                            authDisplayName = signedInUser?.displayName.orEmpty(),
+                            onSuccess = onSuccess,
+                            onError = onError
                         )
                     }
                 } catch (cancelErr: kotlinx.coroutines.CancellationException) {
@@ -10377,10 +10434,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         initialInputEmail.isNotBlank() && it.email.equals(initialInputEmail, ignoreCase = true)
                     }
                     if (existingUser != null && existingUser.uid.isNotBlank()) {
-                        completeSignIn(
+                        completeGoogleFirebaseSignIn(
                             uid = existingUser.uid,
+                            initialInputEmail = initialInputEmail,
+                            requestedName = name,
+                            requestedPhotoUrl = photoUrl,
                             authEmail = existingUser.email.orEmpty(),
-                            authDisplayName = existingUser.displayName.orEmpty()
+                            authDisplayName = existingUser.displayName.orEmpty(),
+                            onSuccess = onSuccess,
+                            onError = onError
                         )
                     } else {
                         isAccountCreationInProgress = false
@@ -10394,10 +10456,15 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 initialInputEmail.isNotBlank() && it.email.equals(initialInputEmail, ignoreCase = true)
             }
             if (existingUser != null && existingUser.uid.isNotBlank()) {
-                completeSignIn(
+                completeGoogleFirebaseSignIn(
                     uid = existingUser.uid,
+                    initialInputEmail = initialInputEmail,
+                    requestedName = name,
+                    requestedPhotoUrl = photoUrl,
                     authEmail = existingUser.email.orEmpty(),
-                    authDisplayName = existingUser.displayName.orEmpty()
+                    authDisplayName = existingUser.displayName.orEmpty(),
+                    onSuccess = onSuccess,
+                    onError = onError
                 )
             } else {
                 isAccountCreationInProgress = false
