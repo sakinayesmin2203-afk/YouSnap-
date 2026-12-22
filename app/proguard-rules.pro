@@ -48,8 +48,19 @@
 -keepclassmembers class com.google.android.gms.ads.** { *; }
 -keep class com.google.ads.** { *; }
 -keep class com.google.android.gms.auth.** { *; }
+-keepclassmembers class com.google.android.gms.auth.** { *; }
+-keep class com.google.android.gms.signin.** { *; }
+-keepclassmembers class com.google.android.gms.signin.** { *; }
+-keep class com.google.android.gms.identitycredentials.** { *; }
+-keepclassmembers class com.google.android.gms.identitycredentials.** { *; }
+-keep class com.google.android.gms.common.api.** { *; }
+-keepclassmembers class com.google.android.gms.common.api.** { *; }
 -keep class androidx.credentials.** { *; }
+-keepclassmembers class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
+-keepclassmembers class com.google.android.libraries.identity.googleid.** { *; }
+-keep class com.example.ui.Screen { *; }
+-keep class * extends com.example.ui.Screen { *; }
 -dontwarn com.google.android.gms.**
 -dontwarn androidx.credentials.**
 

@@ -3,9 +3,12 @@ package com.example.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
-import com.example.ui.Toast
+import android.content.pm.PackageManager
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import java.security.MessageDigest
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -53,6 +56,8 @@ import com.example.ui.YouSnapViewModel
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import androidx.credentials.CredentialManager
@@ -71,6 +76,32 @@ private tailrec fun Context?.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+private fun getAppSigningSha1(context: Context): String {
+    return try {
+        val packageManager = context.packageManager
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_SIGNING_CERTIFICATES
+            )
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            val info = packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.GET_SIGNATURES
+            )
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        val certBytes = signatures?.firstOrNull()?.toByteArray() ?: return "Unavailable"
+        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+        digest.joinToString(":") { "%02X".format(it) }
+    } catch (_: Throwable) {
+        "Unavailable"
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LoginScreen(
@@ -84,19 +115,24 @@ fun LoginScreen(
     var passwordVisible by remember { mutableStateOf(false) }
     var errorDialogText by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
+    var launchedFallbackFromCredentialManager by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
     val webClientId = remember(context) {
         val defaultClientId = "87251634633-uc5e77coc96arckiac2si98e0ims7qfm.apps.googleusercontent.com"
-        val webClientIdResId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
-        if (webClientIdResId != 0) {
-            try {
-                context.getString(webClientIdResId).takeIf { it.isNotBlank() } ?: defaultClientId
-            } catch (_: Throwable) {
+        try {
+            context.getString(R.string.default_web_client_id).takeIf { it.isNotBlank() } ?: defaultClientId
+        } catch (_: Throwable) {
+            val webClientIdResId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+            if (webClientIdResId != 0) {
+                try {
+                    context.getString(webClientIdResId).takeIf { it.isNotBlank() } ?: defaultClientId
+                } catch (_: Throwable) {
+                    defaultClientId
+                }
+            } else {
                 defaultClientId
             }
-        } else {
-            defaultClientId
         }
     }
     val credentialManager = remember(context) { CredentialManager.create(context) }
@@ -116,12 +152,16 @@ fun LoginScreen(
     val googleSignInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val wasFallback = launchedFallbackFromCredentialManager
+        launchedFallbackFromCredentialManager = false
         val intentData = result.data
         if (intentData == null) {
             android.util.Log.w("LoginScreen", "Google Sign-In returned null data (resultCode=${result.resultCode})")
             isLoading = false
             if (result.resultCode != Activity.RESULT_CANCELED) {
                 errorDialogText = "Google Sign-In did not return account data. Please try again."
+            } else if (wasFallback) {
+                Toast.makeText(context, "Google Sign-In was cancelled. Please select your Gmail account to log in.", Toast.LENGTH_LONG).show()
             }
             return@rememberLauncherForActivityResult
         }
@@ -134,21 +174,34 @@ fun LoginScreen(
                 android.util.Log.e("LoginScreen", "ApiException in GoogleSignIn (${e.statusCode}): ${e.message}", e)
                 isLoading = false
                 when (e.statusCode) {
-                    GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
+                    GoogleSignInStatusCodes.SIGN_IN_CANCELLED -> {
+                        if (result.resultCode != Activity.RESULT_CANCELED) {
+                            errorDialogText = "Google Sign-In could not complete (code ${e.statusCode}). Please check Google Play Services and try again."
+                        } else {
+                            Toast.makeText(context, "Google Sign-In cancelled.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                     CommonStatusCodes.CANCELED -> {
-                        // User cancelled the account picker
+                        if (result.resultCode != Activity.RESULT_CANCELED || wasFallback) {
+                            val sha1 = getAppSigningSha1(context)
+                            errorDialogText = "Google Sign-In could not complete (code ${e.statusCode}). Check Google Play Services, internet connection, and confirm SHA-1 ($sha1) is added in Firebase Console."
+                        } else {
+                            Toast.makeText(context, "Google Sign-In cancelled.", Toast.LENGTH_SHORT).show()
+                        }
                     }
                     CommonStatusCodes.DEVELOPER_ERROR -> {
-                        errorDialogText = "Google Sign-In failed (code 10: DEVELOPER_ERROR). This APK's signing SHA-1 fingerprint does not match the Android OAuth client in Firebase Console / google-services.json."
+                        val sha1 = getAppSigningSha1(context)
+                        errorDialogText = "Google Sign-In failed (code 10: DEVELOPER_ERROR). This APK's SHA-1 ($sha1) does not match Firebase Console / google-services.json for package ${context.packageName}."
                     }
                     GoogleSignInStatusCodes.SIGN_IN_FAILED -> {
-                        errorDialogText = "Google Sign-In failed (code 12500). Please check Google Play Services and your Firebase OAuth SHA-1 configuration."
+                        val sha1 = getAppSigningSha1(context)
+                        errorDialogText = "Google Sign-In failed (code 12500). Please check Google Play Services and verify SHA-1 ($sha1) in Firebase Console."
                     }
                     CommonStatusCodes.NETWORK_ERROR -> {
                         errorDialogText = "Network error during Google Sign-In. Please check your internet connection and try again."
                     }
                     else -> {
-                        errorDialogText = "Google Sign-In failed (code ${e.statusCode}). Please try again."
+                        errorDialogText = "Google Sign-In failed (code ${e.statusCode}): ${e.localizedMessage ?: "Please try again."}"
                     }
                 }
                 return@rememberLauncherForActivityResult
@@ -163,7 +216,8 @@ fun LoginScreen(
             val idToken = account?.idToken
             if (idToken.isNullOrBlank()) {
                 isLoading = false
-                errorDialogText = "Google Sign-In could not obtain an ID token. Please verify your Firebase Web Client ID and SHA-1 setup."
+                val sha1 = getAppSigningSha1(context)
+                errorDialogText = "Google Sign-In could not obtain an ID token. Verify Firebase Web Client ID and SHA-1 ($sha1)."
                 return@rememberLauncherForActivityResult
             }
             val displayName = account?.displayName ?: email.substringBefore("@").ifBlank { "Google User" }
@@ -190,8 +244,10 @@ fun LoginScreen(
         }
     }
 
-    fun launchLegacyGoogleSignIn() {
+    fun launchLegacyGoogleSignIn(fromFallback: Boolean = false) {
         try {
+            isLoading = true
+            launchedFallbackFromCredentialManager = fromFallback
             val lastSignedIn = GoogleSignIn.getLastSignedInAccount(context)
             if (lastSignedIn != null) {
                 googleSignInClient.signOut().addOnCompleteListener {
@@ -199,6 +255,7 @@ fun LoginScreen(
                         googleSignInLauncher.launch(googleSignInClient.signInIntent)
                     } catch (e: Throwable) {
                         android.util.Log.e("LoginScreen", "Google Sign-In launch failed: ${e.message}", e)
+                        launchedFallbackFromCredentialManager = false
                         isLoading = false
                         errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
                     }
@@ -208,6 +265,7 @@ fun LoginScreen(
             }
         } catch (e: Throwable) {
             android.util.Log.e("LoginScreen", "Google Sign-In signOut/launch failed: ${e.message}", e)
+            launchedFallbackFromCredentialManager = false
             isLoading = false
             errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
         }
@@ -531,6 +589,24 @@ fun LoginScreen(
                                 errorDialogText = "Unable to launch Google Sign-In without an Activity context."
                                 return@Button
                             }
+                            val gmsStatus = try {
+                                GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context)
+                            } catch (_: Throwable) {
+                                ConnectionResult.SUCCESS
+                            }
+                            if (gmsStatus == ConnectionResult.SERVICE_MISSING ||
+                                gmsStatus == ConnectionResult.SERVICE_DISABLED ||
+                                gmsStatus == ConnectionResult.SERVICE_INVALID
+                            ) {
+                                val statusName = try {
+                                    GoogleApiAvailability.getInstance().getErrorString(gmsStatus)
+                                } catch (_: Throwable) {
+                                    "Unavailable ($gmsStatus)"
+                                }
+                                errorDialogText = "Google Play Services is required for Google Sign-In ($statusName). Please enable or update Google Play Services and try again."
+                                return@Button
+                            }
+
                             isLoading = true
                             coroutineScope.launch {
                                 try {
@@ -550,7 +626,7 @@ fun LoginScreen(
                                             ?: email.substringBefore("@").ifBlank { "Google User" }
                                         val photoUrl = googleCred.profilePictureUri?.toString() ?: ""
                                         if (idToken.isBlank()) {
-                                            launchLegacyGoogleSignIn()
+                                            launchLegacyGoogleSignIn(fromFallback = true)
                                         } else {
                                             viewModel.handleGoogleSignInSuccess(
                                                 email = email,
@@ -569,19 +645,23 @@ fun LoginScreen(
                                         }
                                     } else {
                                         android.util.Log.w("LoginScreen", "Unexpected credential type: ${credential.type}, falling back to legacy GoogleSignIn")
-                                        launchLegacyGoogleSignIn()
+                                        launchLegacyGoogleSignIn(fromFallback = true)
                                     }
                                 } catch (e: GetCredentialCancellationException) {
-                                    android.util.Log.w("LoginScreen", "Google Sign-In cancelled or dismissed: ${e.message}", e)
-                                    isLoading = false
+                                    android.util.Log.w(
+                                        "LoginScreen",
+                                        "CredentialManager cancelled/failed (${e.message}); falling back to backup GoogleSignIn",
+                                        e
+                                    )
+                                    launchLegacyGoogleSignIn(fromFallback = true)
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: GetCredentialException) {
                                     android.util.Log.w("LoginScreen", "CredentialManager GetCredentialException (${e.type}): ${e.message}, falling back to legacy GoogleSignIn", e)
-                                    launchLegacyGoogleSignIn()
+                                    launchLegacyGoogleSignIn(fromFallback = true)
                                 } catch (e: Exception) {
                                     android.util.Log.w("LoginScreen", "CredentialManager Sign-In error: ${e.message}, falling back to legacy GoogleSignIn", e)
-                                    launchLegacyGoogleSignIn()
+                                    launchLegacyGoogleSignIn(fromFallback = true)
                                 }
                             }
                         },

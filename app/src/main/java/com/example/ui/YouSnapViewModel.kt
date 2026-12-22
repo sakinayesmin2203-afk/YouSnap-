@@ -1351,7 +1351,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 currentUser.value = user
                 AdMobRevenueTracker.setFallbackViewerUid(activeUserUid())
                 if (user != null) {
-                    if (prefs.getBoolean("pending_logout_signout", false)) {
+                    if (prefs.getBoolean("pending_logout_signout", false) ||
+                        isAccountCreationInProgress ||
+                        isManualLogoutInProgress ||
+                        isHandlingAccountDeletion
+                    ) {
                         return@addAuthStateListener
                     }
                     hadSignedInFirebaseUser = true
@@ -1513,6 +1517,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
     fun fetchAndSyncUserProfile() {
         try {
+            if (isAccountCreationInProgress || isManualLogoutInProgress || isHandlingAccountDeletion || isPasswordResetInProgress) return
             val uid = activeUserUid() ?: return
             val email = auth.currentUser?.email ?: prefs.getString("active_user_email", null)
             loadProfileFromPrefs(uid, email)?.let { cached ->
@@ -1929,22 +1934,28 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         ) {
                             isManualLogoutInProgress = true
                             try {
-                                try { auth.signOut() } catch (_: Throwable) {}
-                                try {
-                                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                                        androidx.credentials.CredentialManager.create(app)
-                                            .clearCredentialState(androidx.credentials.ClearCredentialStateRequest())
-                                    }
-                                } catch (e: Throwable) {
-                                    android.util.Log.w("YouSnapViewModel", "CredentialManager clearCredentialState notice: ${e.message}")
+                                if (prefs.getBoolean("pending_logout_signout", false) && !isAccountCreationInProgress) {
+                                    try { auth.signOut() } catch (_: Throwable) {}
                                 }
-                                try {
-                                    val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
-                                        com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
-                                    ).requestEmail().build()
-                                    com.google.android.gms.auth.api.signin.GoogleSignIn.getClient(app, gso).signOut()
-                                } catch (e: Throwable) {
-                                    android.util.Log.w("YouSnapViewModel", "GoogleSignIn signOut notice: ${e.message}")
+                                if (prefs.getBoolean("pending_logout_signout", false) && !isAccountCreationInProgress) {
+                                    try {
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                            androidx.credentials.CredentialManager.create(app)
+                                                .clearCredentialState(androidx.credentials.ClearCredentialStateRequest())
+                                        }
+                                    } catch (e: Throwable) {
+                                        android.util.Log.w("YouSnapViewModel", "CredentialManager clearCredentialState notice: ${e.message}")
+                                    }
+                                }
+                                if (prefs.getBoolean("pending_logout_signout", false) && !isAccountCreationInProgress) {
+                                    try {
+                                        val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
+                                            com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
+                                        ).requestEmail().build()
+                                        com.google.android.gms.auth.api.signin.GoogleSignIn.getClient(app, gso).signOut()
+                                    } catch (e: Throwable) {
+                                        android.util.Log.w("YouSnapViewModel", "GoogleSignIn signOut notice: ${e.message}")
+                                    }
                                 }
                             } finally {
                                 prefs.edit().remove("pending_logout_signout").apply()
@@ -3486,6 +3497,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 if (cont.isActive) cont.resume(result)
             }.addOnFailureListener { exception ->
                 if (cont.isActive) cont.resumeWithException(exception)
+            }.addOnCanceledListener {
+                if (cont.isActive) cont.cancel()
             }
         }
 
@@ -8497,6 +8510,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         val uid = uidOverride?.trim()?.takeIf { it.isNotBlank() } ?: currentAuthUid
         if (uid.isBlank() || currentAuthUid != uid) return
         if (prefs.getBoolean("pending_logout_signout", false) ||
+            isAccountCreationInProgress ||
             isPasswordResetInProgress ||
             isHandlingAccountDeletion ||
             isManualLogoutInProgress
@@ -9371,8 +9385,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     }
                 } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
                     if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED) {
-                        handleRemoteAccountDeleted(uid, "Your account session is no longer valid.")
-                        return@launch
+                        try {
+                            withTimeoutOrNull(6_000L) {
+                                awaitTask(user.getIdToken(true))
+                            }
+                        } catch (_: com.google.firebase.auth.FirebaseAuthInvalidUserException) {
+                            handleRemoteAccountDeleted(uid, "Your account session is no longer valid.")
+                            return@launch
+                        } catch (_: Throwable) {}
+                        if (auth.currentUser == null) {
+                            handleRemoteAccountDeleted(uid, "Your account session is no longer valid.")
+                            return@launch
+                        }
                     }
                 } catch (_: Exception) {}
             } finally {
@@ -9581,61 +9605,51 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             return@withContext true
         }
 
-        try {
-            val mapSnap = withTimeoutOrNull(5000L) {
-                awaitTask(db.collection("usernames").document(lower).get(Source.SERVER))
-            } ?: withTimeoutOrNull(4000L) {
-                awaitTask(db.collection("usernames").document(lower).get())
-            }
-            if (mapSnap != null && mapSnap.exists()) {
-                val ownerUid = mapSnap.getString("uid")?.trim().orEmpty()
-                if (ownerUid.isNotBlank() && ownerUid != currentUid) {
-                    return@withContext true
+        coroutineScope {
+            val usernameDocDeferred = async {
+                try {
+                    val mapSnap = withTimeoutOrNull(3_500L) {
+                        awaitTask(db.collection("usernames").document(lower).get(Source.SERVER))
+                    } ?: withTimeoutOrNull(2_000L) {
+                        awaitTask(db.collection("usernames").document(lower).get())
+                    }
+                    if (mapSnap != null && mapSnap.exists()) {
+                        val ownerUid = mapSnap.getString("uid")?.trim().orEmpty()
+                        ownerUid.isNotBlank() && ownerUid != currentUid
+                    } else {
+                        false
+                    }
+                } catch (_: Exception) {
+                    false
                 }
             }
-        } catch (_: Exception) {}
 
-        val queries = listOf(
-            db.collection("users").whereEqualTo("usernameLower", lower).limit(5),
-            db.collection("users").whereEqualTo("username", clean).limit(5),
-            db.collection("users").whereEqualTo("username", lower).limit(5),
-            db.collection("users").whereEqualTo("username", lower.replaceFirstChar { it.uppercase() }).limit(5)
-        ).distinct()
+            val queries = listOf(
+                db.collection("users").whereEqualTo("usernameLower", lower).limit(5),
+                db.collection("users").whereEqualTo("username", clean).limit(5),
+                db.collection("users").whereEqualTo("username", lower).limit(5)
+            ).distinct()
 
-        for (q in queries) {
-            try {
-                val snap = withTimeoutOrNull(5000L) { awaitTask(q.get(Source.SERVER)) }
-                    ?: withTimeoutOrNull(4000L) { awaitTask(q.get()) }
-                val conflict = snap?.documents?.any { doc ->
-                    val status = doc.getString("status")?.trim().orEmpty()
-                    val isDeleted = doc.getBoolean("isDeleted") == true ||
-                        doc.getBoolean("deleted") == true ||
-                        status.equals("Deleted", ignoreCase = true)
-                    !isDeleted && doc.id != currentUid
-                } == true
-                if (conflict) return@withContext true
-            } catch (_: Exception) {}
-        }
-
-        try {
-            val allSnap = withTimeoutOrNull(6000L) {
-                awaitTask(db.collection("users").limit(500).get(Source.SERVER))
-            } ?: withTimeoutOrNull(4000L) {
-                awaitTask(db.collection("users").limit(500).get())
+            val queryDeferreds = queries.map { q ->
+                async {
+                    try {
+                        val snap = withTimeoutOrNull(3_500L) { awaitTask(q.get(Source.SERVER)) }
+                            ?: withTimeoutOrNull(2_000L) { awaitTask(q.get()) }
+                        snap?.documents?.any { doc ->
+                            val status = doc.getString("status")?.trim().orEmpty()
+                            val isDeleted = doc.getBoolean("isDeleted") == true ||
+                                doc.getBoolean("deleted") == true ||
+                                status.equals("Deleted", ignoreCase = true)
+                            !isDeleted && doc.id != currentUid
+                        } == true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
             }
-            val found = allSnap?.documents?.any { doc ->
-                val status = doc.getString("status")?.trim().orEmpty()
-                val isDeleted = doc.getBoolean("isDeleted") == true ||
-                    doc.getBoolean("deleted") == true ||
-                    status.equals("Deleted", ignoreCase = true)
-                !isDeleted &&
-                    doc.id != currentUid &&
-                    doc.getString("username")?.trim()?.removePrefix("@").equals(clean, ignoreCase = true)
-            } == true
-            if (found) return@withContext true
-        } catch (_: Exception) {}
 
-        false
+            usernameDocDeferred.await() || queryDeferreds.awaitAll().any { it }
+        }
     }
 
     private suspend fun claimUsernameIndex(
@@ -10029,6 +10043,19 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         isHandlingRemoteSessionRevocation = false
         isPasswordResetInProgress = false
         isAccountCreationInProgress = true
+        _accountRestrictionState.value = AccountRestrictionState()
+
+        fun dispatchSuccess() {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                onSuccess()
+            }
+        }
+
+        fun dispatchError(message: String) {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                onError(message)
+            }
+        }
 
         fun completeSignIn(
             uid: String,
@@ -10078,9 +10105,21 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                     appPin = "",
                                     monetizationStatus = "Not Eligible"
                                 )
-                                withContext(Dispatchers.IO) {
-                                    awaitTask(userDocRef.set(buildUserDocMap(uniqueInitialProfile, uid), SetOptions.merge()))
-                                    claimUsernameIndex(uid, uniqueUsername, normalizedEmail)
+                                val saved = withContext(Dispatchers.IO) {
+                                    val writeRes = withTimeoutOrNull(12_000L) {
+                                        awaitTask(userDocRef.set(buildUserDocMap(uniqueInitialProfile, uid), SetOptions.merge()))
+                                        true
+                                    }
+                                    if (writeRes != true) return@withContext false
+                                    withTimeoutOrNull(3_000L) {
+                                        claimUsernameIndex(uid, uniqueUsername, normalizedEmail)
+                                    }
+                                    true
+                                }
+                                if (!saved) {
+                                    isAccountCreationInProgress = false
+                                    dispatchError("Timed out saving your Google profile to Firestore. Please check your internet connection and try again.")
+                                    return@launch
                                 }
                                 isAccountCreationInProgress = false
                                 hadSignedInFirebaseUser = true
@@ -10098,21 +10137,21 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                 if (normalizedEmail.isNotBlank()) {
                                     recordRegisteredGoogleEmail(normalizedEmail)
                                 }
-                                loadProfileVisitsFromPrefs()
-                                recalculateCreatorStats()
-                                startListeningToFollowing()
-                                startListeningToNotifications()
-                                startListeningToAccountStatus()
-                                registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
-                                startListeningToLoginSessions()
-                                startListeningToMonetizationStatus()
-                                syncFcmToken()
-                                refreshHomeFeed()
-                                onSuccess()
+                                try { loadProfileVisitsFromPrefs() } catch (_: Throwable) {}
+                                try { recalculateCreatorStats() } catch (_: Throwable) {}
+                                try { startListeningToFollowing() } catch (_: Throwable) {}
+                                try { startListeningToNotifications() } catch (_: Throwable) {}
+                                try { startListeningToAccountStatus() } catch (_: Throwable) {}
+                                try { registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true) } catch (_: Throwable) {}
+                                try { startListeningToLoginSessions() } catch (_: Throwable) {}
+                                try { startListeningToMonetizationStatus() } catch (_: Throwable) {}
+                                try { syncFcmToken() } catch (_: Throwable) {}
+                                try { refreshHomeFeed() } catch (_: Throwable) {}
+                                dispatchSuccess()
                             } catch (writeErr: Exception) {
                                 isAccountCreationInProgress = false
                                 android.util.Log.e("YouSnapViewModel", "Google Sign-In create user doc failed: ${writeErr.message}", writeErr)
-                                onError("Failed to save your Google profile to Firestore: ${writeErr.localizedMessage ?: "Please try again."}")
+                                dispatchError("Failed to save your Google profile to Firestore: ${writeErr.localizedMessage ?: "Please try again."}")
                             }
                         }
                     } else {
@@ -10216,18 +10255,18 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                     claimUsernameIndex(uid, resolvedProfile.username.trim(), resolvedProfile.email)
                                 }
                             }
-                            loadProfileVisitsFromPrefs()
-                            recalculateCreatorStats()
-                            reconcileContentWithUsers()
-                            startListeningToFollowing()
-                            startListeningToNotifications()
-                            startListeningToAccountStatus()
-                            registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true)
-                            startListeningToLoginSessions()
-                            startListeningToMonetizationStatus()
-                            syncFcmToken()
-                            refreshHomeFeed()
-                            onSuccess()
+                            try { loadProfileVisitsFromPrefs() } catch (_: Throwable) {}
+                            try { recalculateCreatorStats() } catch (_: Throwable) {}
+                            try { reconcileContentWithUsers() } catch (_: Throwable) {}
+                            try { startListeningToFollowing() } catch (_: Throwable) {}
+                            try { startListeningToNotifications() } catch (_: Throwable) {}
+                            try { startListeningToAccountStatus() } catch (_: Throwable) {}
+                            try { registerCurrentDeviceSession(uidOverride = uid, isFreshLogin = true) } catch (_: Throwable) {}
+                            try { startListeningToLoginSessions() } catch (_: Throwable) {}
+                            try { startListeningToMonetizationStatus() } catch (_: Throwable) {}
+                            try { syncFcmToken() } catch (_: Throwable) {}
+                            try { refreshHomeFeed() } catch (_: Throwable) {}
+                            dispatchSuccess()
                         }
 
                         if (pendingSyncMap.isNotEmpty()) {
@@ -10248,52 +10287,80 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
                 viewModelScope.launch {
                     try {
+                        var lastFirestoreError: Throwable? = null
                         val doc = withTimeoutOrNull(8_000L) {
                             try {
                                 awaitTask(userDocRef.get(Source.SERVER))
-                            } catch (_: Throwable) {
+                            } catch (err: Throwable) {
+                                lastFirestoreError = err
                                 null
                             }
                         } ?: withTimeoutOrNull(5_000L) {
                             try {
                                 awaitTask(userDocRef.get())
-                            } catch (_: Throwable) {
+                            } catch (err: Throwable) {
+                                if (lastFirestoreError == null) lastFirestoreError = err
                                 null
                             }
-                        } ?: try {
-                            awaitTask(userDocRef.get(Source.CACHE))
-                        } catch (_: Throwable) {
-                            null
+                        } ?: withTimeoutOrNull(3_000L) {
+                            try {
+                                awaitTask(userDocRef.get(Source.CACHE))
+                            } catch (err: Throwable) {
+                                if (lastFirestoreError == null) lastFirestoreError = err
+                                null
+                            }
                         }
 
                         if (doc != null) {
                             handleUserDoc(doc)
                         } else {
                             isAccountCreationInProgress = false
-                            onError("Failed to connect to Firestore. Please check your internet connection and try again.")
+                            val detail = lastFirestoreError?.localizedMessage?.takeIf { it.isNotBlank() }
+                                ?: "Please check your internet connection and try again."
+                            dispatchError("Failed to connect to Firestore: $detail")
                         }
                     } catch (e: Throwable) {
                         isAccountCreationInProgress = false
                         android.util.Log.e("YouSnapViewModel", "Google Sign-In Firestore fetch failed: ${e.message}", e)
-                        onError("Failed to connect to Firestore: ${e.localizedMessage ?: "Please check your internet connection and try again."}")
+                        dispatchError("Failed to connect to Firestore: ${e.localizedMessage ?: "Please check your internet connection and try again."}")
                     }
                 }
             } catch (e: Throwable) {
                 isAccountCreationInProgress = false
                 android.util.Log.e("YouSnapViewModel", "Google Sign-In unexpected error: ${e.message}", e)
-                onError("Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}")
+                dispatchError("Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}")
             }
         }
 
         if (!idToken.isNullOrBlank()) {
-            try {
-                val credential = com.google.firebase.auth.GoogleAuthProvider.getCredential(idToken, null)
-                auth.signInWithCredential(credential).addOnSuccessListener { result ->
-                    val signedInUser = result.user ?: auth.currentUser
+            viewModelScope.launch {
+                try {
+                    val credential = com.google.firebase.auth.GoogleAuthProvider.getCredential(idToken, null)
+                    val authResult = withTimeoutOrNull(20_000L) {
+                        awaitTask(auth.signInWithCredential(credential))
+                    }
+                    if (authResult == null) {
+                        val existingUser = auth.currentUser?.takeIf {
+                            initialInputEmail.isNotBlank() && it.email.equals(initialInputEmail, ignoreCase = true)
+                        }
+                        if (existingUser != null && existingUser.uid.isNotBlank()) {
+                            completeSignIn(
+                                uid = existingUser.uid,
+                                authEmail = existingUser.email.orEmpty(),
+                                authDisplayName = existingUser.displayName.orEmpty()
+                            )
+                        } else {
+                            isAccountCreationInProgress = false
+                            dispatchError("Firebase Google authentication timed out. Please check your internet connection and try again.")
+                        }
+                        return@launch
+                    }
+
+                    val signedInUser = authResult.user ?: auth.currentUser
                     val uid = signedInUser?.uid
                     if (uid.isNullOrBlank()) {
                         isAccountCreationInProgress = false
-                        onError("Could not obtain your Firebase account ID. Please try again.")
+                        dispatchError("Could not obtain your Firebase account ID. Please try again.")
                     } else {
                         completeSignIn(
                             uid = uid,
@@ -10301,7 +10368,11 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             authDisplayName = signedInUser?.displayName.orEmpty()
                         )
                     }
-                }.addOnFailureListener { authErr ->
+                } catch (cancelErr: kotlinx.coroutines.CancellationException) {
+                    isAccountCreationInProgress = false
+                    android.util.Log.w("YouSnapViewModel", "Firebase Google auth cancelled: ${cancelErr.message}")
+                    dispatchError("Firebase Google authentication was cancelled. Please try again.")
+                } catch (authErr: Throwable) {
                     val existingUser = auth.currentUser?.takeIf {
                         initialInputEmail.isNotBlank() && it.email.equals(initialInputEmail, ignoreCase = true)
                     }
@@ -10314,13 +10385,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     } else {
                         isAccountCreationInProgress = false
                         android.util.Log.e("YouSnapViewModel", "Firebase Google auth failed: ${authErr.message}", authErr)
-                        onError("Firebase Google authentication failed: ${authErr.localizedMessage ?: "Please try again."}")
+                        dispatchError("Firebase Google authentication failed: ${authErr.localizedMessage ?: "Please try again."}")
                     }
                 }
-            } catch (e: Throwable) {
-                isAccountCreationInProgress = false
-                android.util.Log.e("YouSnapViewModel", "Firebase Google auth exception: ${e.message}", e)
-                onError("Firebase Google authentication error: ${e.localizedMessage ?: "Please try again."}")
             }
         } else {
             val existingUser = auth.currentUser?.takeIf {
@@ -10334,7 +10401,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 )
             } else {
                 isAccountCreationInProgress = false
-                onError("Google Sign-In token is missing. Please try signing in again.")
+                dispatchError("Google Sign-In token is missing. Please try signing in again.")
             }
         }
     }

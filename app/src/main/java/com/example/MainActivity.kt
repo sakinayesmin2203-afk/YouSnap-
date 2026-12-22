@@ -85,8 +85,15 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (hasPausedOnce) {
             hasPausedOnce = false
-            viewModel.verifyCurrentAccountWithServer()
-            viewModel.refreshHomeFeed(showIndicator = false)
+            val screen = viewModel.currentScreen.value
+            if (viewModel.currentUser.value != null &&
+                screen !is Screen.Splash &&
+                screen !is Screen.Login &&
+                screen !is Screen.ForgotPassword
+            ) {
+                viewModel.verifyCurrentAccountWithServer()
+                viewModel.refreshHomeFeed(showIndicator = false)
+            }
         }
     }
 
