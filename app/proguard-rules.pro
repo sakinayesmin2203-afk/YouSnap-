@@ -53,8 +53,10 @@
 -keepclassmembers class com.google.android.gms.signin.** { *; }
 -keep class com.google.android.gms.identitycredentials.** { *; }
 -keepclassmembers class com.google.android.gms.identitycredentials.** { *; }
--keep class com.google.android.gms.common.api.** { *; }
--keepclassmembers class com.google.android.gms.common.api.** { *; }
+-keep class com.google.android.gms.common.** { *; }
+-keepclassmembers class com.google.android.gms.common.** { *; }
+-keep class com.google.android.gms.tasks.** { *; }
+-keepclassmembers class com.google.android.gms.tasks.** { *; }
 -keep class androidx.credentials.** { *; }
 -keepclassmembers class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }

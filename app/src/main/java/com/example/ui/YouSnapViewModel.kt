@@ -10037,39 +10037,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         _accountRestrictionState.value = AccountRestrictionState()
     }
 
-    fun cancelExternalGoogleSignIn() {
-        isAccountCreationInProgress = false
-    }
-
-    fun handleFirebaseGoogleAuthResult(
-        signedInUser: com.google.firebase.auth.FirebaseUser,
-        onSuccess: () -> Unit,
-        onError: (String) -> Unit
-    ) {
-        prepareExternalGoogleSignIn()
-        val uid = signedInUser.uid
-        val authEmail = signedInUser.email.orEmpty().trim()
-        val authDisplayName = signedInUser.displayName.orEmpty().trim()
-        val photoUrl = signedInUser.photoUrl?.toString().orEmpty()
-        if (uid.isBlank()) {
-            isAccountCreationInProgress = false
-            viewModelScope.launch(Dispatchers.Main.immediate) {
-                onError("Could not obtain your Firebase account ID. Please try again.")
-            }
-            return
-        }
-        completeGoogleFirebaseSignIn(
-            uid = uid,
-            initialInputEmail = authEmail.lowercase(),
-            requestedName = authDisplayName,
-            requestedPhotoUrl = photoUrl,
-            authEmail = authEmail,
-            authDisplayName = authDisplayName,
-            onSuccess = onSuccess,
-            onError = onError
-        )
-    }
-
     private fun completeGoogleFirebaseSignIn(
         uid: String,
         initialInputEmail: String,

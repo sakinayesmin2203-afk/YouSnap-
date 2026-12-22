@@ -60,17 +60,15 @@ import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
+import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.CustomCredential
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
-import com.google.firebase.auth.AuthResult
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.OAuthProvider
-import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -118,76 +116,9 @@ fun LoginScreen(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var errorDialogText by remember { mutableStateOf<String?>(null) }
-    var browserFallbackPromptText by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
     var launchedFallbackFromCredentialManager by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
-
-    fun attachFirebaseOAuthTaskListeners(authTask: Task<AuthResult>) {
-        authTask
-            .addOnSuccessListener { authResult ->
-                val signedInUser = authResult.user ?: FirebaseAuth.getInstance().currentUser
-                if (signedInUser == null) {
-                    viewModel.cancelExternalGoogleSignIn()
-                    isLoading = false
-                    errorDialogText = "Google sign-in completed, but your account details were unavailable. Please try again."
-                } else {
-                    viewModel.handleFirebaseGoogleAuthResult(
-                        signedInUser = signedInUser,
-                        onSuccess = {
-                            isLoading = false
-                            onLoginSuccess()
-                        },
-                        onError = { err ->
-                            isLoading = false
-                            errorDialogText = err
-                        }
-                    )
-                }
-            }
-            .addOnFailureListener { err ->
-                viewModel.cancelExternalGoogleSignIn()
-                isLoading = false
-                android.util.Log.e("LoginScreen", "Firebase OAuthProvider Google Sign-In failed: ${err.message}", err)
-                errorDialogText = "Google Sign-In failed: ${err.localizedMessage ?: "Please check your internet connection and try again."}"
-            }
-            .addOnCanceledListener {
-                viewModel.cancelExternalGoogleSignIn()
-                isLoading = false
-                Toast.makeText(context, "Google Sign-In was cancelled.", Toast.LENGTH_SHORT).show()
-            }
-    }
-
-    fun launchWebGoogleSignIn(activity: Activity) {
-        try {
-            viewModel.prepareExternalGoogleSignIn()
-            isLoading = true
-            browserFallbackPromptText = null
-            val provider = OAuthProvider.newBuilder("google.com")
-                .addCustomParameter("prompt", "select_account")
-                .build()
-            val task = FirebaseAuth.getInstance()
-                .startActivityForSignInWithProvider(activity, provider)
-            attachFirebaseOAuthTaskListeners(task)
-        } catch (e: Throwable) {
-            viewModel.cancelExternalGoogleSignIn()
-            isLoading = false
-            android.util.Log.e("LoginScreen", "Unable to launch browser Google Sign-In: ${e.message}", e)
-            errorDialogText = "Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}"
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        try {
-            val pendingTask = FirebaseAuth.getInstance().pendingAuthResult
-            if (pendingTask != null) {
-                viewModel.prepareExternalGoogleSignIn()
-                isLoading = true
-                attachFirebaseOAuthTaskListeners(pendingTask)
-            }
-        } catch (_: Throwable) {
-        }
-    }
 
     val webClientId = remember(context) {
         val defaultClientId = "87251634633-uc5e77coc96arckiac2si98e0ims7qfm.apps.googleusercontent.com"
@@ -208,7 +139,7 @@ fun LoginScreen(
     }
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
-    // Legacy Google Sign-In Client (used as fallback when Credential Manager is unavailable)
+    // Legacy Google Sign-In Client (used as native in-app fallback when Credential Manager is unavailable)
     val googleSignInClient = remember(context, webClientId) {
         val gsoBuilder = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestEmail()
@@ -225,16 +156,15 @@ fun LoginScreen(
     ) { result ->
         val wasFallback = launchedFallbackFromCredentialManager
         launchedFallbackFromCredentialManager = false
-        val activity = context.findActivity()
         val intentData = result.data
         if (intentData == null) {
             android.util.Log.w("LoginScreen", "Google Sign-In returned null data (resultCode=${result.resultCode}, wasFallback=$wasFallback)")
-            if (result.resultCode != Activity.RESULT_CANCELED && activity != null) {
-                launchWebGoogleSignIn(activity)
+            isLoading = false
+            if (wasFallback || result.resultCode != Activity.RESULT_CANCELED) {
+                val sha1 = getAppSigningSha1(context)
+                errorDialogText = "Google Sign-In could not finish (result=${result.resultCode}). Check Google Play Services, internet connection, and verify SHA-1 ($sha1) is registered in Firebase Console for ${context.packageName}."
             } else {
-                isLoading = false
-                browserFallbackPromptText =
-                    "Google Play Services did not complete Sign-In (Active SHA-1: ${getAppSigningSha1(context)}). Tap 'Continue via Browser' to sign in directly with your Gmail account."
+                Toast.makeText(context, "Google Sign-In cancelled.", Toast.LENGTH_SHORT).show()
             }
             return@rememberLauncherForActivityResult
         }
@@ -245,65 +175,44 @@ fun LoginScreen(
                 task.getResult(ApiException::class.java)
             } catch (e: ApiException) {
                 android.util.Log.e("LoginScreen", "ApiException in GoogleSignIn (${e.statusCode}): ${e.message}", e)
+                isLoading = false
+                val sha1 = getAppSigningSha1(context)
                 when (e.statusCode) {
-                    GoogleSignInStatusCodes.SIGN_IN_CANCELLED -> {
-                        if (result.resultCode != Activity.RESULT_CANCELED && activity != null) {
-                            launchWebGoogleSignIn(activity)
+                    GoogleSignInStatusCodes.SIGN_IN_CANCELLED,
+                    CommonStatusCodes.CANCELED -> {
+                        if (wasFallback || result.resultCode != Activity.RESULT_CANCELED) {
+                            errorDialogText = "Google Sign-In could not complete (code ${e.statusCode}). Please check Google Play Services, internet connection, and verify SHA-1 ($sha1) is registered in Firebase Console for ${context.packageName}."
                         } else {
-                            isLoading = false
-                            browserFallbackPromptText =
-                                "Google Sign-In returned cancelled (code 12501). If you selected a Gmail account and stayed on this screen, tap 'Continue via Browser' to sign in directly with Gmail."
+                            Toast.makeText(context, "Google Sign-In cancelled.", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    CommonStatusCodes.CANCELED,
-                    CommonStatusCodes.DEVELOPER_ERROR,
-                    GoogleSignInStatusCodes.SIGN_IN_FAILED,
-                    CommonStatusCodes.INTERNAL_ERROR -> {
-                        if (activity != null) {
-                            android.util.Log.w("LoginScreen", "Legacy Google Sign-In failed with code ${e.statusCode}; launching browser OAuth fallback")
-                            launchWebGoogleSignIn(activity)
-                        } else {
-                            isLoading = false
-                            val sha1 = getAppSigningSha1(context)
-                            errorDialogText = "Google Sign-In failed (code ${e.statusCode}). Verify SHA-1 ($sha1) in Firebase Console and try again."
-                        }
+                    CommonStatusCodes.DEVELOPER_ERROR -> {
+                        errorDialogText = "Google Sign-In failed (code 10: DEVELOPER_ERROR). This APK's SHA-1 ($sha1) does not match Firebase Console / google-services.json for package ${context.packageName}."
+                    }
+                    GoogleSignInStatusCodes.SIGN_IN_FAILED -> {
+                        errorDialogText = "Google Sign-In failed (code 12500). Please update Google Play Services and verify SHA-1 ($sha1) in Firebase Console."
                     }
                     CommonStatusCodes.NETWORK_ERROR -> {
-                        isLoading = false
                         errorDialogText = "Network error during Google Sign-In. Please check your internet connection and try again."
                     }
                     else -> {
-                        if (activity != null) {
-                            launchWebGoogleSignIn(activity)
-                        } else {
-                            isLoading = false
-                            errorDialogText = "Google Sign-In failed (code ${e.statusCode}): ${e.localizedMessage ?: "Please try again."}"
-                        }
+                        errorDialogText = "Google Sign-In failed (code ${e.statusCode}): ${e.localizedMessage ?: "Please try again."}"
                     }
                 }
                 return@rememberLauncherForActivityResult
             } catch (e: Throwable) {
                 android.util.Log.e("LoginScreen", "Error in getSignedInAccountFromIntent: ${e.message}", e)
-                if (activity != null) {
-                    launchWebGoogleSignIn(activity)
-                } else {
-                    isLoading = false
-                    errorDialogText = "Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}"
-                }
+                isLoading = false
+                errorDialogText = "Google Sign-In failed: ${e.localizedMessage ?: "Please try again."}"
                 return@rememberLauncherForActivityResult
             }
 
             val email = account?.email.orEmpty().trim()
             val idToken = account?.idToken
             if (idToken.isNullOrBlank()) {
-                if (activity != null) {
-                    android.util.Log.w("LoginScreen", "Legacy Google Sign-In returned blank idToken; launching browser OAuth fallback")
-                    launchWebGoogleSignIn(activity)
-                } else {
-                    isLoading = false
-                    val sha1 = getAppSigningSha1(context)
-                    errorDialogText = "Google Sign-In could not obtain an ID token. Verify Firebase Web Client ID and SHA-1 ($sha1)."
-                }
+                isLoading = false
+                val sha1 = getAppSigningSha1(context)
+                errorDialogText = "Google Sign-In could not obtain an ID token. Verify Firebase Web Client ID and SHA-1 ($sha1)."
                 return@rememberLauncherForActivityResult
             }
             val displayName = account?.displayName ?: email.substringBefore("@").ifBlank { "Google User" }
@@ -331,7 +240,6 @@ fun LoginScreen(
     }
 
     fun launchLegacyGoogleSignIn(fromFallback: Boolean = false) {
-        val activity = context.findActivity()
         try {
             isLoading = true
             launchedFallbackFromCredentialManager = fromFallback
@@ -343,12 +251,8 @@ fun LoginScreen(
                     } catch (e: Throwable) {
                         android.util.Log.e("LoginScreen", "Google Sign-In launch failed: ${e.message}", e)
                         launchedFallbackFromCredentialManager = false
-                        if (activity != null) {
-                            launchWebGoogleSignIn(activity)
-                        } else {
-                            isLoading = false
-                            errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
-                        }
+                        isLoading = false
+                        errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
                     }
                 }
             } else {
@@ -357,12 +261,8 @@ fun LoginScreen(
         } catch (e: Throwable) {
             android.util.Log.e("LoginScreen", "Google Sign-In signOut/launch failed: ${e.message}", e)
             launchedFallbackFromCredentialManager = false
-            if (activity != null) {
-                launchWebGoogleSignIn(activity)
-            } else {
-                isLoading = false
-                errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
-            }
+            isLoading = false
+            errorDialogText = "Google Sign-In error: ${e.localizedMessage ?: "Please try again."}"
         }
     }
 
@@ -693,18 +593,18 @@ fun LoginScreen(
                                 gmsStatus == ConnectionResult.SERVICE_DISABLED ||
                                 gmsStatus == ConnectionResult.SERVICE_INVALID
                             ) {
-                                launchWebGoogleSignIn(activity)
+                                val statusName = try {
+                                    GoogleApiAvailability.getInstance().getErrorString(gmsStatus)
+                                } catch (_: Throwable) {
+                                    "Unavailable ($gmsStatus)"
+                                }
+                                errorDialogText = "Google Play Services is required for Google Sign-In ($statusName). Please enable or update Google Play Services and try again."
                                 return@Button
                             }
 
                             isLoading = true
                             coroutineScope.launch {
-                                try {
-                                    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = webClientId).build()
-                                    val request = GetCredentialRequest.Builder()
-                                        .addCredentialOption(signInOption)
-                                        .build()
-                                    val credential = credentialManager.getCredential(activity, request).credential
+                                suspend fun handleGoogleCredential(credential: androidx.credentials.Credential): Boolean {
                                     if (credential is CustomCredential &&
                                         credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
                                     ) {
@@ -715,43 +615,81 @@ fun LoginScreen(
                                             ?.takeIf { it.isNotBlank() }
                                             ?: email.substringBefore("@").ifBlank { "Google User" }
                                         val photoUrl = googleCred.profilePictureUri?.toString() ?: ""
-                                        if (idToken.isBlank()) {
-                                            launchLegacyGoogleSignIn(fromFallback = true)
-                                        } else {
-                                            viewModel.handleGoogleSignInSuccess(
-                                                email = email,
-                                                name = displayName,
-                                                idToken = idToken,
-                                                photoUrl = photoUrl,
-                                                onSuccess = {
-                                                    isLoading = false
-                                                    onLoginSuccess()
-                                                },
-                                                onError = { err ->
-                                                    isLoading = false
-                                                    errorDialogText = err
-                                                }
-                                            )
+                                        if (idToken.isBlank()) return false
+                                        viewModel.handleGoogleSignInSuccess(
+                                            email = email,
+                                            name = displayName,
+                                            idToken = idToken,
+                                            photoUrl = photoUrl,
+                                            onSuccess = {
+                                                isLoading = false
+                                                onLoginSuccess()
+                                            },
+                                            onError = { err ->
+                                                isLoading = false
+                                                errorDialogText = err
+                                            }
+                                        )
+                                        return true
+                                    }
+                                    return false
+                                }
+
+                                suspend fun tryOneTapGoogleIdOption(): Boolean {
+                                    return try {
+                                        try {
+                                            credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                                        } catch (_: Throwable) {
                                         }
-                                    } else {
-                                        android.util.Log.w("LoginScreen", "Unexpected credential type: ${credential.type}, falling back to legacy GoogleSignIn")
-                                        launchLegacyGoogleSignIn(fromFallback = true)
+                                        val googleIdOption = GetGoogleIdOption.Builder()
+                                            .setFilterByAuthorizedAccounts(false)
+                                            .setServerClientId(webClientId)
+                                            .setAutoSelectEnabled(false)
+                                            .build()
+                                        val oneTapRequest = GetCredentialRequest.Builder()
+                                            .addCredentialOption(googleIdOption)
+                                            .build()
+                                        val cred = credentialManager.getCredential(activity, oneTapRequest).credential
+                                        handleGoogleCredential(cred)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (t: Throwable) {
+                                        android.util.Log.w("LoginScreen", "GetGoogleIdOption fallback failed: ${t.message}", t)
+                                        false
+                                    }
+                                }
+
+                                try {
+                                    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = webClientId).build()
+                                    val request = GetCredentialRequest.Builder()
+                                        .addCredentialOption(signInOption)
+                                        .build()
+                                    val credential = credentialManager.getCredential(activity, request).credential
+                                    val handled = handleGoogleCredential(credential)
+                                    if (!handled) {
+                                        if (!tryOneTapGoogleIdOption()) {
+                                            launchLegacyGoogleSignIn(fromFallback = true)
+                                        }
                                     }
                                 } catch (e: GetCredentialCancellationException) {
                                     android.util.Log.w(
                                         "LoginScreen",
-                                        "CredentialManager cancelled/failed (${e.message}); falling back to backup GoogleSignIn",
+                                        "CredentialManager cancelled/failed (${e.message}); falling back to legacy GoogleSignIn",
                                         e
                                     )
                                     launchLegacyGoogleSignIn(fromFallback = true)
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: GetCredentialException) {
-                                    android.util.Log.w("LoginScreen", "CredentialManager GetCredentialException (${e.type}): ${e.message}, falling back to legacy GoogleSignIn", e)
-                                    launchLegacyGoogleSignIn(fromFallback = true)
+                                    android.util.Log.w("LoginScreen", "CredentialManager GetCredentialException (${e.type}): ${e.message}, trying GetGoogleIdOption then legacy GoogleSignIn", e)
+                                    if (!tryOneTapGoogleIdOption()) {
+                                        launchLegacyGoogleSignIn(fromFallback = true)
+                                    }
                                 } catch (e: Exception) {
                                     android.util.Log.w("LoginScreen", "CredentialManager Sign-In error: ${e.message}, falling back to legacy GoogleSignIn", e)
-                                    launchLegacyGoogleSignIn(fromFallback = true)
+                                    if (!tryOneTapGoogleIdOption()) {
+                                        launchLegacyGoogleSignIn(fromFallback = true)
+                                    }
                                 }
                             }
                         },
@@ -869,37 +807,6 @@ fun LoginScreen(
                     }
                 }
             }
-        }
-
-        // Browser Google Sign-In fallback prompt if Play Services aborted
-        if (browserFallbackPromptText != null) {
-            AlertDialog(
-                onDismissRequest = { browserFallbackPromptText = null },
-                title = { Text("Continue with Google", fontWeight = FontWeight.Bold, color = Color(0xFF0F2C59)) },
-                text = { Text(browserFallbackPromptText ?: "", fontSize = 14.sp) },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            val activity = context.findActivity()
-                            browserFallbackPromptText = null
-                            if (activity != null) {
-                                launchWebGoogleSignIn(activity)
-                            } else {
-                                errorDialogText = "Unable to launch browser Google Sign-In without an Activity context."
-                            }
-                        }
-                    ) {
-                        Text("Continue via Browser", fontWeight = FontWeight.Bold, color = Color(0xFF0F2C59))
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { browserFallbackPromptText = null }) {
-                        Text("Cancel", color = Color(0xFF64748B))
-                    }
-                },
-                shape = RoundedCornerShape(16.dp),
-                containerColor = Color.White
-            )
         }
 
         // Render premium custom validation error alert dialog
