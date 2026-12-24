@@ -10145,7 +10145,10 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                             try { syncFcmToken() } catch (_: Throwable) {}
                             try { refreshHomeFeed() } catch (_: Throwable) {}
                             dispatchSuccess()
-                        } catch (writeErr: Exception) {
+                        } catch (cancelErr: kotlinx.coroutines.CancellationException) {
+                            isAccountCreationInProgress = false
+                            throw cancelErr
+                        } catch (writeErr: Throwable) {
                             isAccountCreationInProgress = false
                             android.util.Log.e("YouSnapViewModel", "Google Sign-In create user doc failed: ${writeErr.message}", writeErr)
                             dispatchError("Failed to save your Google profile to Firestore: ${writeErr.localizedMessage ?: "Please try again."}")
