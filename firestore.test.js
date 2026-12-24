@@ -472,6 +472,33 @@ test("Follows, comments, reels_comments, notifications, support_tickets, and ad_
     })
   );
 
+  // Support & About ticket submitted via SupportHelpScreen
+  await assertSucceeds(
+    aliceDb.collection("support_tickets").doc("ticket_support_about_1").set({
+      userId: ALICE_UID,
+      reporterUserId: ALICE_UID,
+      creatorName: "Alice",
+      name: "Alice",
+      creatorUsername: "alice",
+      username: "alice",
+      email: "alice@example.com",
+      category: "Bug Report",
+      subject: "Bug Report",
+      message: "Video upload freezes at 90%.",
+      description: "Video upload freezes at 90%.",
+      details: "Video upload freezes at 90%.",
+      source: "support_about",
+      status: "Open",
+      timestamp: Date.now(),
+    })
+  );
+  await assertFails(bobDb.collection("support_tickets").doc("ticket_support_about_1").get());
+  const adminDb = adminContext().firestore();
+  await assertSucceeds(adminDb.collection("support_tickets").doc("ticket_support_about_1").get());
+  await assertSucceeds(
+    adminDb.collection("support_tickets").doc("ticket_support_about_1").update({ status: "Resolved" })
+  );
+
   // Ad events
   await assertSucceeds(
     aliceDb.collection("ad_events").doc("ad_1").set({

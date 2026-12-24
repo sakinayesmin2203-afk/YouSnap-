@@ -986,6 +986,164 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    private fun normalizeProfileImageToUprightJpegBytes(
+        rawBytes: ByteArray,
+        maxDim: Int = 1024
+    ): ByteArray? {
+        if (rawBytes.isEmpty()) return null
+        return try {
+            val exifOrientation = try {
+                java.io.ByteArrayInputStream(rawBytes).use { exifIn ->
+                    android.media.ExifInterface(exifIn).getAttributeInt(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL
+                    )
+                }
+            } catch (_: Throwable) {
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+
+            var uprightBitmap: Bitmap? = if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                var sampleSize = 1
+                while (bounds.outWidth / sampleSize > maxDim * 2 || bounds.outHeight / sampleSize > maxDim * 2) {
+                    sampleSize *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                val rawBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                if (rawBmp != null) {
+                    val matrix = android.graphics.Matrix()
+                    when (exifOrientation) {
+                        android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                        android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                        android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                        android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                        android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                        android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                            matrix.postRotate(90f)
+                            matrix.postScale(-1f, 1f)
+                        }
+                        android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                            matrix.postRotate(270f)
+                            matrix.postScale(-1f, 1f)
+                        }
+                    }
+                    if (!matrix.isIdentity) {
+                        val transformed = Bitmap.createBitmap(
+                            rawBmp,
+                            0,
+                            0,
+                            rawBmp.width,
+                            rawBmp.height,
+                            matrix,
+                            true
+                        )
+                        if (transformed !== rawBmp) rawBmp.recycle()
+                        transformed
+                    } else {
+                        rawBmp
+                    }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+
+            if (uprightBitmap == null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                uprightBitmap = try {
+                    val source = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(rawBytes))
+                    android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        val longest = maxOf(w, h)
+                        if (longest > maxDim && longest > 0) {
+                            val scale = maxDim.toFloat() / longest.toFloat()
+                            decoder.setTargetSize(
+                                (w * scale).toInt().coerceAtLeast(1),
+                                (h * scale).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+
+            val decoded = uprightBitmap ?: return null
+            val longestSide = maxOf(decoded.width, decoded.height)
+            val sizedBitmap = if (longestSide > maxDim && longestSide > 0) {
+                val scale = maxDim.toFloat() / longestSide.toFloat()
+                val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+                val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+                if (scaled !== decoded) decoded.recycle()
+                scaled
+            } else {
+                decoded
+            }
+
+            val bitmapToCompress = if (sizedBitmap.hasAlpha()) {
+                val opaque = Bitmap.createBitmap(
+                    sizedBitmap.width,
+                    sizedBitmap.height,
+                    Bitmap.Config.ARGB_8888
+                )
+                val canvas = android.graphics.Canvas(opaque)
+                canvas.drawColor(android.graphics.Color.WHITE)
+                canvas.drawBitmap(sizedBitmap, 0f, 0f, null)
+                sizedBitmap.recycle()
+                opaque
+            } else {
+                sizedBitmap
+            }
+
+            val out = ByteArrayOutputStream()
+            bitmapToCompress.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            bitmapToCompress.recycle()
+            out.toByteArray().takeIf { it.isNotEmpty() }
+        } catch (t: Throwable) {
+            android.util.Log.w("YouSnapViewModel", "normalizeProfileImageToUprightJpegBytes skipped: ${t.message}")
+            null
+        }
+    }
+
+    suspend fun prepareNormalizedProfilePhotoUri(sourceUri: Uri): String = withContext(Dispatchers.IO) {
+        try {
+            val rawBytes = if (sourceUri.scheme.equals("file", ignoreCase = true) && !sourceUri.path.isNullOrBlank()) {
+                File(sourceUri.path!!).inputStream().use { it.readBytes() }
+            } else {
+                app.contentResolver.openInputStream(sourceUri)?.use { it.readBytes() }
+            }
+            if (rawBytes == null || rawBytes.isEmpty()) {
+                return@withContext sourceUri.toString()
+            }
+            val normalizedBytes = normalizeProfileImageToUprightJpegBytes(rawBytes)
+                ?: return@withContext sourceUri.toString()
+
+            app.cacheDir.listFiles { file ->
+                file.name.startsWith("profile_preview_") && file.name.endsWith(".jpg")
+            }?.forEach { oldFile ->
+                try { oldFile.delete() } catch (_: Throwable) {}
+            }
+
+            val previewFile = File(app.cacheDir, "profile_preview_${System.currentTimeMillis()}.jpg")
+            previewFile.writeBytes(normalizedBytes)
+            if (previewFile.exists() && previewFile.length() > 0L) {
+                Uri.fromFile(previewFile).toString()
+            } else {
+                sourceUri.toString()
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            sourceUri.toString()
+        }
+    }
+
     private suspend fun uploadProfileImageToFirebaseStorage(
         uid: String,
         rawUriString: String
@@ -1027,41 +1185,7 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
-        val uploadBytes = try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-            var sampleSize = 1
-            val maxDim = 1024
-            while (bounds.outWidth / sampleSize > maxDim || bounds.outHeight / sampleSize > maxDim) {
-                sampleSize *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            if (decoded != null) {
-                val bitmapToCompress = if (decoded.hasAlpha()) {
-                    val opaque = Bitmap.createBitmap(
-                        decoded.width,
-                        decoded.height,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    val canvas = android.graphics.Canvas(opaque)
-                    canvas.drawColor(android.graphics.Color.WHITE)
-                    canvas.drawBitmap(decoded, 0f, 0f, null)
-                    decoded.recycle()
-                    opaque
-                } else {
-                    decoded
-                }
-                val out = ByteArrayOutputStream()
-                bitmapToCompress.compress(Bitmap.CompressFormat.JPEG, 88, out)
-                bitmapToCompress.recycle()
-                out.toByteArray().takeIf { it.isNotEmpty() } ?: rawBytes
-            } else {
-                rawBytes
-            }
-        } catch (_: Throwable) {
-            rawBytes
-        }
+        val uploadBytes = normalizeProfileImageToUprightJpegBytes(rawBytes) ?: rawBytes
 
         val metadata = StorageMetadata.Builder()
             .setContentType("image/jpeg")
@@ -9563,19 +9687,58 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             }
     }
 
-    fun submitSupportTicket(subject: String, description: String) {
-        val uid = auth.currentUser?.uid ?: activeUserUid().orEmpty()
-        if (uid.isBlank()) return
-        db.collection("support_tickets").add(
-            mapOf(
-                "userId" to uid,
-                "subject" to subject,
-                "description" to description,
-                "status" to "Open",
-                "timestamp" to System.currentTimeMillis(),
-                "createdAt" to FieldValue.serverTimestamp()
-            )
+    fun submitSupportTicket(
+        subject: String,
+        description: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> }
+    ) {
+        val currentFirebaseUser = auth.currentUser
+        val uid = currentFirebaseUser?.uid ?: activeUserUid().orEmpty()
+        if (uid.isBlank() || currentFirebaseUser == null) {
+            onResult(false, "Please sign in with your account before submitting a support ticket.")
+            return
+        }
+        val cleanDescription = description.trim()
+        if (cleanDescription.isEmpty()) {
+            onResult(false, "Please describe the problem first.")
+            return
+        }
+        val cleanCategory = subject.trim().ifBlank { "General Support" }
+        val profile = _profileState.value
+        val email = profile.email.ifBlank { currentFirebaseUser.email.orEmpty() }
+        val creatorName = profile.name.ifBlank { currentFirebaseUser.displayName.orEmpty() }
+        val creatorUsername = profile.username
+        val creatorAvatar = resolveCurrentUserRemotePhotoUrl()
+
+        val ticketData = hashMapOf<String, Any>(
+            "userId" to uid,
+            "reporterUserId" to uid,
+            "creatorName" to creatorName,
+            "name" to creatorName,
+            "creatorUsername" to creatorUsername,
+            "username" to creatorUsername,
+            "creatorAvatar" to creatorAvatar,
+            "email" to email,
+            "category" to cleanCategory,
+            "subject" to cleanCategory,
+            "message" to cleanDescription,
+            "description" to cleanDescription,
+            "details" to cleanDescription,
+            "source" to "support_about",
+            "status" to "Open",
+            "timestamp" to System.currentTimeMillis(),
+            "createdAt" to FieldValue.serverTimestamp()
         )
+
+        db.collection("support_tickets")
+            .add(ticketData)
+            .addOnSuccessListener {
+                onResult(true, null)
+            }
+            .addOnFailureListener { e ->
+                android.util.Log.e("YouSnapViewModel", "Error submitting support ticket: ${e.message}", e)
+                onResult(false, e.localizedMessage ?: "Failed to submit ticket. Please try again.")
+            }
     }
 
     fun resetFeedAlgorithm() {}

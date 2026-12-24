@@ -49,6 +49,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
+import kotlinx.coroutines.launch
 
 // Generic Sub-Screen TopBar to avoid repeating
 @OptIn(ExperimentalMaterial3Api::class)
@@ -82,11 +83,13 @@ fun EditProfileScreen(
     var category by remember { mutableStateOf(profile.category) }
     var profilePic by remember { mutableStateOf(profile.profilePic) }
     var hasPickedLocalPhoto by remember { mutableStateOf(false) }
+    var isPreparingPhoto by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(profile.profilePic) {
-        if (!hasPickedLocalPhoto && !isSaving && profile.profilePic.isNotBlank()) {
+        if (!hasPickedLocalPhoto && !isSaving && !isPreparingPhoto && profile.profilePic.isNotBlank()) {
             profilePic = profile.profilePic
         }
     }
@@ -98,8 +101,12 @@ fun EditProfileScreen(
     ) { uri ->
         if (uri != null) {
             hasPickedLocalPhoto = true
-            profilePic = uri.toString()
             errorMessage = null
+            coroutineScope.launch {
+                isPreparingPhoto = true
+                profilePic = viewModel.prepareNormalizedProfilePhotoUri(uri)
+                isPreparingPhoto = false
+            }
         }
     }
 
@@ -140,7 +147,12 @@ fun EditProfileScreen(
                         .background(Color.DarkGray),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (profilePic.isNotEmpty() && (profilePic.startsWith("content://") || profilePic.startsWith("http"))) {
+                    if (profilePic.isNotEmpty() && (
+                            profilePic.startsWith("content://") ||
+                                profilePic.startsWith("file://") ||
+                                profilePic.startsWith("http")
+                            )
+                    ) {
                         AsyncImage(
                             model = profilePic,
                             contentDescription = "Profile Photo",
@@ -159,13 +171,13 @@ fun EditProfileScreen(
             }
 
             Text(
-                if (isSaving) "Uploading & saving..." else "Change Profile Photo",
-                color = if (isSaving) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f) else MaterialTheme.colorScheme.primary,
+                if (isSaving) "Uploading & saving..." else if (isPreparingPhoto) "Preparing photo..." else "Change Profile Photo",
+                color = if (isSaving || isPreparingPhoto) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f) else MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Bold,
                 fontSize = 14.sp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = !isSaving) {
+                    .clickable(enabled = !isSaving && !isPreparingPhoto) {
                         galleryLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
@@ -274,7 +286,7 @@ fun EditProfileScreen(
 
             Button(
                 onClick = {
-                    if (isSaving) return@Button
+                    if (isSaving || isPreparingPhoto) return@Button
                     if (username.trim().isEmpty() || name.trim().isEmpty()) {
                         errorMessage = "Name and Username cannot be empty."
                     } else {
@@ -291,7 +303,7 @@ fun EditProfileScreen(
                         }
                     }
                 },
-                enabled = !isSaving,
+                enabled = !isSaving && !isPreparingPhoto,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.onSurface),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
@@ -3834,6 +3846,9 @@ fun SupportHelpScreen(
 ) {
     var selectedProblemType by remember { mutableStateOf("Bug Report") }
     var problemDescription by remember { mutableStateOf("") }
+    var isSubmitting by remember { mutableStateOf(false) }
+    var showConfirmationDialog by remember { mutableStateOf(false) }
+    var submitErrorMessage by remember { mutableStateOf<String?>(null) }
     val problemTypes = listOf("Bug Report", "Monetization Issue", "Privacy Breach", "Feedback", "Other")
 
     Scaffold(
@@ -3883,13 +3898,22 @@ fun SupportHelpScreen(
                     value = selectedProblemType,
                     onValueChange = {},
                     readOnly = true,
+                    enabled = !isSubmitting,
                     shape = RoundedCornerShape(10.dp),
                     trailingIcon = {
-                        IconButton(onClick = { expandedDropdown = true }) {
+                        IconButton(
+                            onClick = { if (!isSubmitting) expandedDropdown = true },
+                            enabled = !isSubmitting
+                        ) {
                             Icon(Icons.Default.ArrowDropDown, contentDescription = "Expand")
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().clickable { expandedDropdown = true }
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clickable(enabled = !isSubmitting) { expandedDropdown = true }
                 )
                 DropdownMenu(
                     expanded = expandedDropdown,
@@ -3910,8 +3934,12 @@ fun SupportHelpScreen(
             // Description input
             OutlinedTextField(
                 value = problemDescription,
-                onValueChange = { problemDescription = it },
+                onValueChange = {
+                    problemDescription = it
+                    submitErrorMessage = null
+                },
                 label = { Text("What went wrong? Describe the issue in detail...") },
+                enabled = !isSubmitting,
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -3922,12 +3950,25 @@ fun SupportHelpScreen(
 
             Button(
                 onClick = {
+                    if (isSubmitting) return@Button
                     if (problemDescription.trim().isEmpty()) {
                         Toast.makeText(viewModel.app, "Please describe the problem first!", Toast.LENGTH_SHORT).show()
                     } else {
-                        viewModel.submitSupportTicket(selectedProblemType, problemDescription)
+                        isSubmitting = true
+                        submitErrorMessage = null
+                        viewModel.submitSupportTicket(selectedProblemType, problemDescription) { success, err ->
+                            isSubmitting = false
+                            if (success) {
+                                problemDescription = ""
+                                showConfirmationDialog = true
+                                Toast.makeText(viewModel.app, "Support ticket submitted successfully!", Toast.LENGTH_SHORT).show()
+                            } else {
+                                submitErrorMessage = err ?: "Could not submit ticket. Please try again."
+                            }
+                        }
                     }
                 },
+                enabled = !isSubmitting,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
@@ -3935,7 +3976,21 @@ fun SupportHelpScreen(
                     .height(48.dp)
                     .testTag("support_submit_button")
             ) {
-                Text("Submit Ticket", fontWeight = FontWeight.Bold, color = Color.White)
+                if (isSubmitting) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text("Submitting...", fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+                } else {
+                    Text("Submit Ticket", fontWeight = FontWeight.Bold, color = Color.White)
+                }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -3949,6 +4004,52 @@ fun SupportHelpScreen(
                 modifier = Modifier.fillMaxWidth()
             )
         }
+    }
+
+    if (showConfirmationDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmationDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.CheckCircle,
+                    contentDescription = "Ticket Submitted",
+                    tint = Color(0xFF10B981),
+                    modifier = Modifier.size(32.dp)
+                )
+            },
+            title = { Text("Ticket Submitted", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Your support report has been sent to our Admin Support team. We will review it shortly.",
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showConfirmationDialog = false }) {
+                    Text("OK", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    if (!submitErrorMessage.isNullOrBlank()) {
+        AlertDialog(
+            onDismissRequest = { submitErrorMessage = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.ErrorOutline,
+                    contentDescription = "Submission Error",
+                    tint = Color(0xFFD32F2F)
+                )
+            },
+            title = { Text("Submission Failed", fontWeight = FontWeight.Bold) },
+            text = { Text(submitErrorMessage.orEmpty(), fontSize = 14.sp) },
+            confirmButton = {
+                TextButton(onClick = { submitErrorMessage = null }) {
+                    Text("OK", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 }
 
