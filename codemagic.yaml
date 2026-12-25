@@ -46,7 +46,7 @@ workflows:
             cp .env.example .env
           fi
 
-          # Decode fixed debug.keystore strictly from debug.keystore.base64 (never generate random keys)
+          # Decode fixed debug.keystore from debug.keystore.base64 (or embedded fixed fallback; never generate random keys)
           if [ -f debug.keystore ] && [ ! -s debug.keystore ]; then
             rm -f debug.keystore
           fi
@@ -59,6 +59,16 @@ workflows:
               else
                 base64 -D -i debug.keystore.base64 -o debug.keystore 2>/dev/null || base64 -d debug.keystore.base64 > debug.keystore
               fi
+            fi
+          fi
+          if [ ! -s debug.keystore ]; then
+            FIXED_DEBUG_KEYSTORE_B64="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"
+            if command -v python3 >/dev/null 2>&1; then
+              FIXED_DEBUG_KEYSTORE_B64="$FIXED_DEBUG_KEYSTORE_B64" python3 -c "import base64, os, pathlib; pathlib.Path('debug.keystore').write_bytes(base64.b64decode(os.environ['FIXED_DEBUG_KEYSTORE_B64']))"
+            elif base64 --help 2>&1 | grep -q -- "--decode"; then
+              printf '%s' "$FIXED_DEBUG_KEYSTORE_B64" | base64 --decode > debug.keystore
+            else
+              printf '%s' "$FIXED_DEBUG_KEYSTORE_B64" | base64 -d > debug.keystore 2>/dev/null || printf '%s' "$FIXED_DEBUG_KEYSTORE_B64" | base64 -D > debug.keystore
             fi
           fi
 
@@ -122,8 +132,9 @@ workflows:
       - name: Build Release APK
         script: |
           ./gradlew assembleRelease --no-daemon --max-workers=2 --no-configuration-cache --console=plain
-          APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner 2>/dev/null | head -n 1)"
-          RELEASE_APK="$(find app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -n 1)"
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          APKSIGNER="$(find "$SDK_DIR/build-tools" -name apksigner 2>/dev/null | head -n 1 || true)"
+          RELEASE_APK="$(find app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -n 1 || true)"
           if [ -n "$APKSIGNER" ] && [ -n "$RELEASE_APK" ]; then
             echo "Release APK verified signing fingerprints ($RELEASE_APK):"
             "$APKSIGNER" verify --print-certs "$RELEASE_APK" | grep -E "SHA-1|SHA-256" || true
@@ -186,7 +197,17 @@ workflows:
             fi
           fi
           if [ ! -s debug.keystore ]; then
-            echo "ERROR: debug.keystore.base64 is missing or could not be decoded. Refusing to generate a random keystore so SHA-1/SHA-256 stays fixed."
+            FIXED_DEBUG_KEYSTORE_B64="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"
+            if command -v python3 >/dev/null 2>&1; then
+              FIXED_DEBUG_KEYSTORE_B64="$FIXED_DEBUG_KEYSTORE_B64" python3 -c "import base64, os, pathlib; pathlib.Path('debug.keystore').write_bytes(base64.b64decode(os.environ['FIXED_DEBUG_KEYSTORE_B64']))"
+            elif base64 --help 2>&1 | grep -q -- "--decode"; then
+              printf '%s' "$FIXED_DEBUG_KEYSTORE_B64" | base64 --decode > debug.keystore
+            else
+              printf '%s' "$FIXED_DEBUG_KEYSTORE_B64" | base64 -d > debug.keystore 2>/dev/null || printf '%s' "$FIXED_DEBUG_KEYSTORE_B64" | base64 -D > debug.keystore
+            fi
+          fi
+          if [ ! -s debug.keystore ]; then
+            echo "ERROR: Could not materialize fixed debug.keystore. Refusing to generate a random keystore so SHA-1/SHA-256 stays fixed."
             exit 1
           fi
           echo "Active fixed debug keystore SHA-1 / SHA-256:"
