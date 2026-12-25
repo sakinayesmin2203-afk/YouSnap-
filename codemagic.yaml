@@ -26,7 +26,7 @@ workflows:
           include: true
           source: true
     scripts:
-      - name: Set up environment and local properties
+      - name: Set up environment and fixed signing keystore
         script: |
           echo "Setting up Android SDK and properties..."
           if [ -n "$ANDROID_SDK_ROOT" ]; then
@@ -46,7 +46,7 @@ workflows:
             cp .env.example .env
           fi
 
-          # Ensure debug.keystore is decoded consistently from debug.keystore.base64 (macOS + Linux safe)
+          # Decode fixed debug.keystore strictly from debug.keystore.base64 (never generate random keys)
           if [ -f debug.keystore ] && [ ! -s debug.keystore ]; then
             rm -f debug.keystore
           fi
@@ -59,38 +59,60 @@ workflows:
               else
                 base64 -D -i debug.keystore.base64 -o debug.keystore 2>/dev/null || base64 -d debug.keystore.base64 > debug.keystore
               fi
-              if [ ! -s debug.keystore ]; then
-                echo "ERROR: Failed to decode debug.keystore.base64!"
-                exit 1
-              fi
-            else
-              echo "WARNING: debug.keystore.base64 not found; generating a temporary debug.keystore"
-              keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
             fi
           fi
 
-          # 1. If KEYSTORE_BASE64 is configured in Codemagic secrets, decode it for release builds
+          # Resolve fixed Release Keystore (1. KEYSTORE_BASE64, 2. CM/FCI keystore, 3. repo my-upload-key.jks, 4. fixed debug.keystore)
+          RESOLVED_KEYSTORE=""
           if [ -n "$KEYSTORE_BASE64" ]; then
-            TARGET_KEYSTORE="${KEYSTORE_PATH:-$CM_BUILD_DIR/release-keystore.jks}"
-            TARGET_PATH="$TARGET_KEYSTORE" python3 -c "import base64, os, pathlib; pathlib.Path(os.environ['TARGET_PATH']).write_bytes(base64.b64decode(os.environ['KEYSTORE_BASE64'].strip()))" 2>/dev/null || true
-            if [ -s "$TARGET_KEYSTORE" ] && [ -n "$CM_ENV" ]; then
-              echo "KEYSTORE_PATH=$TARGET_KEYSTORE" >> "$CM_ENV"
-              export KEYSTORE_PATH="$TARGET_KEYSTORE"
-            fi
-          elif [ -z "$KEYSTORE_PATH" ] && [ -f "my-upload-key.jks" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            # 2. Fallback to repo's fixed my-upload-key.jks only when all signing secrets are configured
-            if [ -n "$CM_ENV" ]; then
-              echo "KEYSTORE_PATH=$PWD/my-upload-key.jks" >> "$CM_ENV"
-            fi
-            export KEYSTORE_PATH="$PWD/my-upload-key.jks"
+            RESOLVED_KEYSTORE="${KEYSTORE_PATH:-$CM_BUILD_DIR/release-keystore.jks}"
+            TARGET_PATH="$RESOLVED_KEYSTORE" python3 -c "import base64, os, pathlib; pathlib.Path(os.environ['TARGET_PATH']).write_bytes(base64.b64decode(os.environ['KEYSTORE_BASE64'].strip()))"
+          elif [ -n "$KEYSTORE_PATH" ] && [ -s "$KEYSTORE_PATH" ]; then
+            RESOLVED_KEYSTORE="$KEYSTORE_PATH"
+          elif [ -n "$CM_KEYSTORE_PATH" ] && [ -s "$CM_KEYSTORE_PATH" ]; then
+            RESOLVED_KEYSTORE="$CM_KEYSTORE_PATH"
+            KEYSTORE_PASSWORD="${KEYSTORE_PASSWORD:-$CM_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${KEY_ALIAS:-$CM_KEY_ALIAS}"
+            KEY_PASSWORD="${KEY_PASSWORD:-$CM_KEY_PASSWORD}"
+          elif [ -n "$FCI_KEYSTORE_PATH" ] && [ -s "$FCI_KEYSTORE_PATH" ]; then
+            RESOLVED_KEYSTORE="$FCI_KEYSTORE_PATH"
+            KEYSTORE_PASSWORD="${KEYSTORE_PASSWORD:-$FCI_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${KEY_ALIAS:-$FCI_KEY_ALIAS}"
+            KEY_PASSWORD="${KEY_PASSWORD:-$FCI_KEY_PASSWORD}"
+          elif [ -f "my-upload-key.jks" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            RESOLVED_KEYSTORE="$PWD/my-upload-key.jks"
           fi
 
-          if [ -n "$KEYSTORE_PATH" ] && [ -s "$KEYSTORE_PATH" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
-            echo "Using fixed Release Keystore: $KEYSTORE_PATH (SHA-1 / SHA-256 stays identical on every build):"
-            keytool -list -v -keystore "$KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | grep -E "SHA1:|SHA256:" || true
-          else
-            echo "WARNING: Release keystore secrets not fully set; falling back to debug.keystore:"
+          if [ -n "$RESOLVED_KEYSTORE" ] && [ -s "$RESOLVED_KEYSTORE" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            export KEYSTORE_PATH="$RESOLVED_KEYSTORE"
+            if [ -n "$CM_ENV" ]; then
+              {
+                echo "KEYSTORE_PATH=$RESOLVED_KEYSTORE"
+                echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+                echo "KEY_ALIAS=$KEY_ALIAS"
+                echo "KEY_PASSWORD=$KEY_PASSWORD"
+              } >> "$CM_ENV"
+            fi
+            echo "Using fixed Release Keystore: $RESOLVED_KEYSTORE"
+            keytool -list -v -keystore "$RESOLVED_KEYSTORE" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" | grep -E "SHA1:|SHA256:" || true
+          elif [ -s "debug.keystore" ]; then
+            export KEYSTORE_PATH="$PWD/debug.keystore"
+            export KEYSTORE_PASSWORD="android"
+            export KEY_ALIAS="androiddebugkey"
+            export KEY_PASSWORD="android"
+            if [ -n "$CM_ENV" ]; then
+              {
+                echo "KEYSTORE_PATH=$PWD/debug.keystore"
+                echo "KEYSTORE_PASSWORD=android"
+                echo "KEY_ALIAS=androiddebugkey"
+                echo "KEY_PASSWORD=android"
+              } >> "$CM_ENV"
+            fi
+            echo "Using fixed fallback keystore (debug.keystore decoded from debug.keystore.base64):"
             keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
+          else
+            echo "ERROR: No fixed keystore found (neither release keystore secrets nor debug.keystore.base64). Refusing to generate a random keystore so SHA-1/SHA-256 never changes."
+            exit 1
           fi
 
       - name: Prepare Gradle wrapper
@@ -100,21 +122,21 @@ workflows:
       - name: Build Release APK
         script: |
           ./gradlew assembleRelease --no-daemon --max-workers=2 --no-configuration-cache --console=plain
+          APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner 2>/dev/null | head -n 1)"
+          RELEASE_APK="$(find app/build/outputs/apk/release -name '*.apk' 2>/dev/null | head -n 1)"
+          if [ -n "$APKSIGNER" ] && [ -n "$RELEASE_APK" ]; then
+            echo "Release APK verified signing fingerprints ($RELEASE_APK):"
+            "$APKSIGNER" verify --print-certs "$RELEASE_APK" | grep -E "SHA-1|SHA-256" || true
+          fi
 
       - name: Build Release AAB (App Bundle)
         script: |
           ./gradlew bundleRelease --no-daemon --max-workers=2 --no-configuration-cache --console=plain
 
-      - name: Build Debug APK (fallback)
-        script: |
-          ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --console=plain
-
     artifacts:
-      - app/build/outputs/**/*.apk
-      - app/build/outputs/**/*.aab
+      - app/build/outputs/apk/release/**/*.apk
+      - app/build/outputs/bundle/release/**/*.aab
       - app/build/outputs/**/mapping.txt
-      - "**/*.apk"
-      - "**/*.aab"
     publishing:
       email:
         recipients:
@@ -135,7 +157,7 @@ workflows:
         GRADLE_OPTS: "-Xmx4g -XX:MaxMetaspaceSize=1g"
       java: 21
     scripts:
-      - name: Set up environment and local properties
+      - name: Set up environment and fixed debug keystore
         script: |
           if [ -n "$ANDROID_SDK_ROOT" ]; then
             echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
@@ -161,16 +183,13 @@ workflows:
               else
                 base64 -D -i debug.keystore.base64 -o debug.keystore 2>/dev/null || base64 -d debug.keystore.base64 > debug.keystore
               fi
-              if [ ! -s debug.keystore ]; then
-                echo "ERROR: Failed to decode debug.keystore.base64!"
-                exit 1
-              fi
-            else
-              echo "WARNING: debug.keystore.base64 not found; generating a temporary debug.keystore"
-              keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
             fi
           fi
-          echo "Active signing keystore SHA-1 / SHA-256:"
+          if [ ! -s debug.keystore ]; then
+            echo "ERROR: debug.keystore.base64 is missing or could not be decoded. Refusing to generate a random keystore so SHA-1/SHA-256 stays fixed."
+            exit 1
+          fi
+          echo "Active fixed debug keystore SHA-1 / SHA-256:"
           keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:" || true
       - name: Prepare Gradle wrapper
         script: |
@@ -179,8 +198,7 @@ workflows:
         script: |
           ./gradlew assembleDebug --no-daemon --max-workers=2 --no-configuration-cache --console=plain
     artifacts:
-      - app/build/outputs/**/*.apk
-      - "**/*.apk"
+      - app/build/outputs/apk/debug/**/*.apk
     publishing:
       email:
         recipients:
