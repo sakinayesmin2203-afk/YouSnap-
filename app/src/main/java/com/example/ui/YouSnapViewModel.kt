@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -3393,7 +3394,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun deleteSupabaseMediaUrls(urls: Iterable<String>): List<DeleteResult> {
         val seenKeys = mutableSetOf<String>()
-        val results = mutableListOf<DeleteResult>()
+        val firebaseUrls = mutableListOf<String>()
+        val supabaseTargets = mutableListOf<String>()
+
         for (rawUrl in urls) {
             val trimmed = rawUrl.trim()
             if (trimmed.isBlank()) continue
@@ -3404,12 +3407,8 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             if (trimmed.contains("firebasestorage.googleapis.com", ignoreCase = true) ||
                 trimmed.startsWith("gs://", ignoreCase = true)
             ) {
-                if (!seenKeys.add(trimmed)) continue
-                try {
-                    awaitTask(FirebaseStorage.getInstance().getReferenceFromUrl(trimmed).delete())
-                    results.add(DeleteResult(isSuccess = true, responseCode = 200))
-                } catch (e: Exception) {
-                    android.util.Log.w("YouSnapViewModel", "Firebase Storage media delete notice: ${e.message}")
+                if (seenKeys.add(trimmed)) {
+                    firebaseUrls.add(trimmed)
                 }
                 continue
             }
@@ -3420,15 +3419,43 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 key
             }
-            val res = supabaseRepository.deleteFileDetailed(target)
-            results.add(res)
-            if (res.isSuccess) {
-                removePendingSupabaseDelete(target)
-            } else if (res.responseCode !in listOf(401, 403, 405)) {
-                savePendingSupabaseDelete(target)
-            }
+            supabaseTargets.add(target)
         }
-        return results
+
+        if (firebaseUrls.isEmpty() && supabaseTargets.isEmpty()) return emptyList()
+
+        return coroutineScope {
+            val firebaseJobs = firebaseUrls.map { url ->
+                async(Dispatchers.IO) {
+                    try {
+                        awaitTask(FirebaseStorage.getInstance().getReferenceFromUrl(url).delete())
+                        DeleteResult(isSuccess = true, responseCode = 200)
+                    } catch (e: StorageException) {
+                        if (e.errorCode == StorageException.ERROR_OBJECT_NOT_FOUND) {
+                            DeleteResult(isSuccess = true, responseCode = 200)
+                        } else {
+                            android.util.Log.w("YouSnapViewModel", "Firebase Storage media delete notice: ${e.message}")
+                            null
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.w("YouSnapViewModel", "Firebase Storage media delete notice: ${e.message}")
+                        null
+                    }
+                }
+            }
+            val supabaseJobs = supabaseTargets.map { target ->
+                async(Dispatchers.IO) {
+                    val res = supabaseRepository.deleteFileDetailed(target)
+                    if (res.isSuccess) {
+                        removePendingSupabaseDelete(target)
+                    } else if (res.responseCode !in listOf(401, 403, 405)) {
+                        savePendingSupabaseDelete(target)
+                    }
+                    res
+                }
+            }
+            (firebaseJobs.awaitAll() + supabaseJobs.awaitAll()).filterNotNull()
+        }
     }
 
     private suspend fun fetchExistingDocSnapshot(docRef: DocumentReference): DocumentSnapshot? = withContext(Dispatchers.IO) {
@@ -3462,23 +3489,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             doc.getString("videoUrl"),
             doc.getString("thumbnailUrl")
         ).map { it.trim() }.filter { it.isNotBlank() }
-    }
-
-    private fun buildMediaUrlVariants(url: String): List<String> {
-        val trimmed = url.trim()
-        if (trimmed.isBlank()) return emptyList()
-        val fullUrl = com.example.data.CdnConfig.getFullMediaUrl(trimmed)
-        val key = extractSupabaseFilename(trimmed)
-        return buildList {
-            add(trimmed)
-            if (fullUrl.isNotBlank()) add(fullUrl)
-            if (!key.isNullOrBlank()) {
-                add(key)
-                add("https://${com.example.data.CdnConfig.PROJECT_ID}.supabase.co/storage/v1/object/public/${com.example.data.CdnConfig.BUCKET_NAME}/$key")
-                add("https://yousnap-cdn.sakinayesmin2203.workers.dev/storage/v1/object/public/${com.example.data.CdnConfig.BUCKET_NAME}/$key")
-                add("https://yousnap-cdn.sakinayesmin2203.workers.dev/storage/v1/object/${com.example.data.CdnConfig.BUCKET_NAME}/$key")
-            }
-        }.distinct()
     }
 
     private suspend fun deleteFirestoreDocRefDetailed(
@@ -3516,8 +3526,24 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                     removePendingFirestoreDelete(col, docId)
                     return@withContext FirestoreDeleteOutcome(success = true)
                 }
-                if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
-                    e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ||
+                if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    // Firestore rules evaluating `resource.data` on a non-existent doc raise PERMISSION_DENIED.
+                    // Verify whether the document actually exists before reporting a permission error.
+                    val serverSnap = try {
+                        withTimeoutOrNull(3_000L) {
+                            awaitTask(docRef.get(Source.SERVER))
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (serverSnap != null && !serverSnap.exists()) {
+                        removePendingFirestoreDelete(col, docId)
+                        return@withContext FirestoreDeleteOutcome(success = true)
+                    }
+                    permanentError = "${e.code.name}: ${e.message ?: "Permission denied"}"
+                    break
+                }
+                if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ||
                     e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.INVALID_ARGUMENT
                 ) {
                     permanentError = "${e.code.name}: ${e.message ?: "Permission denied"}"
@@ -5300,111 +5326,155 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             savePersonalPhotosToPrefs()
             recalculateCreatorStats()
 
-            // 2. Discover & delete from Firestore "posts" collection + collect all remote media URLs
-            val extraMediaUrls = mutableListOf<String>()
-            if (effectiveUrl.isNotBlank()) extraMediaUrls.add(effectiveUrl)
+            // 2. Immediately delete known Firestore doc & Storage media in parallel, while sweeping duplicates concurrently
+            val initialMediaUrls = listOfNotNull(effectiveUrl.takeIf { it.isNotBlank() }).distinct()
+            val primaryDocId = targetPhoto?.firestoreDocId?.takeIf { it.isNotBlank() }
+                ?: trimmedPostId.takeIf { it.startsWith("post_") }
+                ?: cleanId.toLongOrNull()?.let { "post_${safeOwner}_$it" }
+                ?: targetPhoto?.id?.toLongOrNull()?.let { "post_${safeOwner}_$it" }
+            if (!primaryDocId.isNullOrBlank()) {
+                savePendingFirestoreDelete("posts", primaryDocId)
+            }
+
             var firestoreErrorMsg: String? = null
+            var supabaseResults: List<DeleteResult> = emptyList()
 
-            withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO + NonCancellable) {
                 try {
-                    val refsToDelete = linkedMapOf<String, DocumentReference>()
-                    val explicitDocIds = listOfNotNull(
-                        targetPhoto?.firestoreDocId?.takeIf { it.isNotBlank() },
-                        trimmedPostId.takeIf { it.isNotBlank() },
-                        cleanId.takeIf { it.isNotBlank() },
-                        cleanId.toLongOrNull()?.let { "post_${safeOwner}_$it" },
-                        targetPhoto?.id?.toLongOrNull()?.let { "post_${safeOwner}_$it" }
-                    ).distinct()
-
-                    for (docId in explicitDocIds) {
-                        val ref = db.collection("posts").document(docId)
-                        val snap = fetchExistingDocSnapshot(ref)
-                        if (snap != null) {
-                            refsToDelete[ref.path] = ref
-                            extraMediaUrls.addAll(extractRemoteUrlsFromDoc(snap))
+                    val primaryRef = primaryDocId?.let { db.collection("posts").document(it) }
+                    val cachedPrimaryUrls = if (primaryRef != null) {
+                        try {
+                            val cachedSnap = awaitTask(primaryRef.get(Source.CACHE))
+                            if (cachedSnap.exists()) extractRemoteUrlsFromDoc(cachedSnap) else emptyList()
+                        } catch (_: Exception) {
+                            emptyList()
                         }
+                    } else {
+                        emptyList()
                     }
+                    val immediateMediaUrls = (initialMediaUrls + cachedPrimaryUrls).distinct()
+                    immediateMediaUrls.forEach { markUrlDeleted(it) }
 
-                    val idCandidates = listOfNotNull(
-                        trimmedPostId.takeIf { it.isNotBlank() },
-                        cleanId.takeIf { it.isNotBlank() },
-                        targetPhoto?.id?.takeIf { it.isNotBlank() }
-                    ).distinct().take(10)
-                    if (idCandidates.isNotEmpty()) {
-                        try {
-                            val byId = awaitTask(db.collection("posts").whereIn("id", idCandidates).get())
-                            byId.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                extraMediaUrls.addAll(extractRemoteUrlsFromDoc(doc))
-                            }
-                        } catch (_: Exception) {}
-                        try {
-                            val byFirestoreId = awaitTask(db.collection("posts").whereIn("firestoreDocId", idCandidates).get())
-                            byFirestoreId.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                extraMediaUrls.addAll(extractRemoteUrlsFromDoc(doc))
-                            }
-                        } catch (_: Exception) {}
-                    }
+                    val secondaryRefs = linkedMapOf<String, DocumentReference>()
+                    val discoveredExtraUrls = mutableListOf<String>()
 
-                    for (urlVariant in buildMediaUrlVariants(effectiveUrl)) {
-                        try {
-                            val byImageUrl = awaitTask(db.collection("posts").whereEqualTo("imageUrl", urlVariant).get())
-                            byImageUrl.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                extraMediaUrls.addAll(extractRemoteUrlsFromDoc(doc))
-                            }
-                        } catch (_: Exception) {}
-                        try {
-                            val byMediaUrl = awaitTask(db.collection("posts").whereEqualTo("mediaUrl", urlVariant).get())
-                            byMediaUrl.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                extraMediaUrls.addAll(extractRemoteUrlsFromDoc(doc))
-                            }
-                        } catch (_: Exception) {}
-                    }
-
-                    val uidCandidates = listOfNotNull(
-                        auth.currentUser?.uid?.takeIf { it.isNotBlank() },
-                        creatorUid.takeIf { it.isNotBlank() },
-                        resolveUploadUserId(safeOwner).takeIf { it.isNotBlank() }
-                    ).distinct()
-                    val ownerDocs = mutableListOf<DocumentSnapshot>()
-                    for (uid in uidCandidates) {
-                        try {
-                            ownerDocs.addAll(awaitTask(db.collection("posts").whereEqualTo("userId", uid).get()).documents)
-                        } catch (_: Exception) {}
-                        try {
-                            ownerDocs.addAll(awaitTask(db.collection("posts").whereEqualTo("creatorUid", uid).get()).documents)
-                        } catch (_: Exception) {}
-                    }
-                    val usernameVariants = listOf(effectiveOwner.trim(), safeOwner).filter { it.isNotBlank() }.distinct()
-                    for (uname in usernameVariants) {
-                        try {
-                            ownerDocs.addAll(awaitTask(db.collection("posts").whereEqualTo("username", uname).get()).documents)
-                        } catch (_: Exception) {}
-                    }
-
-                    ownerDocs.distinctBy { it.reference.path }.forEach { doc ->
-                        val docUrl = doc.getString("imageUrl") ?: doc.getString("mediaUrl") ?: ""
-                        val docFullUrl = com.example.data.CdnConfig.getFullMediaUrl(docUrl)
-                        val docKey = extractSupabaseFilename(docUrl)
-                        if ((targetKey != null && docKey == targetKey) ||
-                            (effectiveUrl.isNotBlank() && (docUrl == effectiveUrl || docFullUrl == targetFullUrl)) ||
-                            (cleanId.isNotBlank() && doc.getString("id") == cleanId) ||
-                            (!targetPhoto?.firestoreDocId.isNullOrBlank() && doc.id == targetPhoto?.firestoreDocId)
-                        ) {
-                            refsToDelete[doc.reference.path] = doc.reference
-                            extraMediaUrls.addAll(extractRemoteUrlsFromDoc(doc))
+                    coroutineScope {
+                        val primaryDeleteJob = primaryRef?.let { ref ->
+                            async { deleteFirestoreDocRefDetailed(ref) }
                         }
-                    }
-
-                    for (ref in refsToDelete.values) {
-                        val outcome = deleteFirestoreDocRefDetailed(ref)
-                        if (!outcome.success && firestoreErrorMsg == null) {
-                            firestoreErrorMsg = outcome.permanentError
-                                ?: "Failed to delete Firestore post (${ref.id}). Please check your internet connection."
+                        val immediateStorageJob = async {
+                            if (immediateMediaUrls.isNotEmpty()) {
+                                deleteSupabaseMediaUrls(immediateMediaUrls)
+                            } else {
+                                emptyList()
+                            }
                         }
+
+                        val explicitDocIds = listOfNotNull(
+                            trimmedPostId.takeIf { it.isNotBlank() && it != primaryDocId },
+                            cleanId.takeIf { it.isNotBlank() && it != primaryDocId }
+                        ).distinct()
+                        val explicitJobs = explicitDocIds.map { docId ->
+                            async {
+                                val ref = db.collection("posts").document(docId)
+                                val snap = fetchExistingDocSnapshot(ref)
+                                snap?.let { listOf(it) } ?: emptyList()
+                            }
+                        }
+
+                        val idCandidates = listOfNotNull(
+                            trimmedPostId.takeIf { it.isNotBlank() },
+                            cleanId.takeIf { it.isNotBlank() },
+                            targetPhoto?.id?.takeIf { it.isNotBlank() }
+                        ).distinct().take(10)
+                        val queryJobs = mutableListOf<kotlinx.coroutines.Deferred<List<DocumentSnapshot>>>()
+                        if (idCandidates.isNotEmpty()) {
+                            queryJobs += async {
+                                try { awaitTask(db.collection("posts").whereIn("id", idCandidates).get()).documents } catch (_: Exception) { emptyList() }
+                            }
+                            queryJobs += async {
+                                try { awaitTask(db.collection("posts").whereIn("firestoreDocId", idCandidates).get()).documents } catch (_: Exception) { emptyList() }
+                            }
+                        }
+
+                        val directUrlQueries = listOf(effectiveUrl, targetFullUrl)
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                        for (url in directUrlQueries) {
+                            queryJobs += async {
+                                try { awaitTask(db.collection("posts").whereEqualTo("imageUrl", url).get()).documents } catch (_: Exception) { emptyList() }
+                            }
+                            queryJobs += async {
+                                try { awaitTask(db.collection("posts").whereEqualTo("mediaUrl", url).get()).documents } catch (_: Exception) { emptyList() }
+                            }
+                        }
+
+                        val uidCandidates = listOfNotNull(
+                            auth.currentUser?.uid?.takeIf { it.isNotBlank() },
+                            creatorUid.takeIf { it.isNotBlank() },
+                            resolveUploadUserId(safeOwner).takeIf { it.isNotBlank() }
+                        ).distinct()
+                        val ownerQueryJobs = uidCandidates.flatMap { uid ->
+                            listOf(
+                                async { try { awaitTask(db.collection("posts").whereEqualTo("userId", uid).get()).documents } catch (_: Exception) { emptyList() } },
+                                async { try { awaitTask(db.collection("posts").whereEqualTo("creatorUid", uid).get()).documents } catch (_: Exception) { emptyList() } }
+                            )
+                        }
+
+                        val primaryOutcome = primaryDeleteJob?.await()
+                        if (primaryOutcome != null && !primaryOutcome.success && firestoreErrorMsg == null) {
+                            firestoreErrorMsg = primaryOutcome.permanentError
+                                ?: "Failed to delete Firestore post (${primaryRef.id}). Please check your internet connection."
+                        }
+
+                        (explicitJobs.awaitAll().flatten() + queryJobs.awaitAll().flatten())
+                            .distinctBy { it.reference.path }
+                            .forEach { doc ->
+                                if (doc.reference.path != primaryRef?.path) {
+                                    secondaryRefs[doc.reference.path] = doc.reference
+                                }
+                                discoveredExtraUrls.addAll(extractRemoteUrlsFromDoc(doc))
+                            }
+
+                        ownerQueryJobs.awaitAll().flatten()
+                            .distinctBy { it.reference.path }
+                            .forEach { doc ->
+                                val docUrl = doc.getString("imageUrl") ?: doc.getString("mediaUrl") ?: ""
+                                val docFullUrl = com.example.data.CdnConfig.getFullMediaUrl(docUrl)
+                                val docKey = extractSupabaseFilename(docUrl)
+                                if ((targetKey != null && docKey == targetKey) ||
+                                    (effectiveUrl.isNotBlank() && (docUrl == effectiveUrl || docFullUrl == targetFullUrl)) ||
+                                    (cleanId.isNotBlank() && doc.getString("id") == cleanId) ||
+                                    (!targetPhoto?.firestoreDocId.isNullOrBlank() && doc.id == targetPhoto?.firestoreDocId)
+                                ) {
+                                    if (doc.reference.path != primaryRef?.path) {
+                                        secondaryRefs[doc.reference.path] = doc.reference
+                                    }
+                                    discoveredExtraUrls.addAll(extractRemoteUrlsFromDoc(doc))
+                                }
+                            }
+
+                        val remainingUrls = discoveredExtraUrls
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() && it !in immediateMediaUrls }
+                            .distinct()
+                        remainingUrls.forEach { markUrlDeleted(it) }
+
+                        val secondaryDeleteJobs = secondaryRefs.values.map { ref ->
+                            async { ref to deleteFirestoreDocRefDetailed(ref) }
+                        }
+                        val extraStorageJob = async {
+                            if (remainingUrls.isNotEmpty()) deleteSupabaseMediaUrls(remainingUrls) else emptyList()
+                        }
+
+                        for ((ref, outcome) in secondaryDeleteJobs.awaitAll()) {
+                            if (!outcome.success && firestoreErrorMsg == null) {
+                                firestoreErrorMsg = outcome.permanentError
+                                    ?: "Failed to delete Firestore post (${ref.id}). Please check your internet connection."
+                            }
+                        }
+                        supabaseResults = immediateStorageJob.await() + extraStorageJob.await()
                     }
                 } catch (e: Exception) {
                     android.util.Log.w("YouSnapViewModel", "Firestore photo delete notice: ${e.message}")
@@ -5414,9 +5484,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            // 3. Delete all associated media files from Supabase Storage (queues transient errors for retry)
-            extraMediaUrls.forEach { markUrlDeleted(it) }
-            val supabaseResults = deleteSupabaseMediaUrls(extraMediaUrls)
             val supabaseErrorMsg = supabaseResults.firstOrNull { !it.isSuccess }?.let { failed ->
                 failed.errorMessage?.takeIf { it.isNotBlank() }
                     ?: "Supabase Storage delete failed (HTTP ${failed.responseCode})"
@@ -5450,6 +5517,9 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 reelFirestoreDocIdByTimestamp[reel.timestamp],
                 reelFirestoreDocIdById[reel.id]
             ).distinct().filter { it.isNotBlank() }
+            val knownCollection = (reelCollectionByMediaUrl[reel.mediaUrl] ?: reelCollectionById[reel.id])
+                ?.takeIf { it == "reels" || it == "videos" }
+                ?: "reels"
 
             // 1. Remove immediately from local state, Room cache, & local files
             if (reel.mediaUrl.isNotEmpty()) {
@@ -5485,101 +5555,132 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             saveReelsToPrefs()
             recalculateCreatorStats()
 
-            // 2. Discover & delete from BOTH Firestore "reels" and "videos" collections + Room DB
-            val mediaUrlsToDelete = mutableListOf<String>()
-            if (reel.mediaUrl.isNotBlank()) mediaUrlsToDelete.add(reel.mediaUrl)
-            if (reel.mediaUrl360p.isNotBlank()) mediaUrlsToDelete.add(reel.mediaUrl360p)
-            if (reel.thumbnailUrl.isNotBlank()) mediaUrlsToDelete.add(reel.thumbnailUrl)
+            // 2. Immediately delete known Firestore doc & Storage media in parallel, while sweeping duplicates concurrently
+            val initialMediaUrls = listOfNotNull(
+                reel.mediaUrl.takeIf { it.isNotBlank() },
+                reel.mediaUrl360p.takeIf { it.isNotBlank() },
+                reel.thumbnailUrl.takeIf { it.isNotBlank() }
+            ).distinct()
+            val primaryDocId = knownDocIds.firstOrNull()
+                ?: reel.timestamp.takeIf { it > 0L }?.let { "reel_${safeOwner}_$it" }
+            if (!primaryDocId.isNullOrBlank()) {
+                savePendingFirestoreDelete(knownCollection, primaryDocId)
+            }
+
             var firestoreErrorMsg: String? = null
+            var supabaseResults: List<DeleteResult> = emptyList()
 
-            withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO + NonCancellable) {
                 try {
-                    YouSnapDatabase.getDatabase(app).youSnapDao().deleteReelById(reel.id)
-                } catch (_: Exception) {}
+                    val primaryRef = primaryDocId?.let { db.collection(knownCollection).document(it) }
+                    val cachedPrimaryUrls = if (primaryRef != null) {
+                        try {
+                            val cachedSnap = awaitTask(primaryRef.get(Source.CACHE))
+                            if (cachedSnap.exists()) extractRemoteUrlsFromDoc(cachedSnap) else emptyList()
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    val immediateMediaUrls = (initialMediaUrls + cachedPrimaryUrls).distinct()
+                    immediateMediaUrls.forEach { markUrlDeleted(it) }
 
-                try {
-                    val refsToDelete = linkedMapOf<String, DocumentReference>()
-                    val explicitDocIds = (knownDocIds + listOfNotNull(
-                        reel.timestamp.takeIf { it > 0L }?.let { "reel_${safeOwner}_$it" },
-                        reel.timestamp.takeIf { it > 0L }?.let { "video_${safeOwner}_$it" },
-                        reel.id.toString().takeIf { it != "0" },
-                        reel.timestamp.takeIf { it > 0L }?.toString()
-                    )).distinct().filter { it.isNotBlank() }
+                    val secondaryRefs = linkedMapOf<String, DocumentReference>()
+                    val discoveredExtraUrls = mutableListOf<String>()
 
-                    val urlVariants = (buildMediaUrlVariants(reel.mediaUrl) + buildMediaUrlVariants(reel.thumbnailUrl)).distinct()
-                    val uidCandidates = listOfNotNull(
-                        auth.currentUser?.uid?.takeIf { it.isNotBlank() },
-                        reel.creatorUid.takeIf { it.isNotBlank() },
-                        resolveUploadUserId(safeOwner).takeIf { it.isNotBlank() }
-                    ).distinct()
-                    val usernameVariants = listOf(reel.creatorUsername.trim(), safeOwner).filter { it.isNotBlank() }.distinct()
-
-                    for (collectionName in listOf("reels", "videos")) {
-                        val colRef = db.collection(collectionName)
-
-                        for (docId in explicitDocIds) {
-                            val ref = colRef.document(docId)
-                            val snap = fetchExistingDocSnapshot(ref)
-                            if (snap != null) {
-                                refsToDelete[ref.path] = ref
-                                mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(snap))
-                            }
+                    coroutineScope {
+                        val roomDeleteJob = async {
+                            try { YouSnapDatabase.getDatabase(app).youSnapDao().deleteReelById(reel.id) } catch (_: Exception) {}
+                        }
+                        val primaryDeleteJob = primaryRef?.let { ref ->
+                            async { deleteFirestoreDocRefDetailed(ref) }
+                        }
+                        val immediateStorageJob = async {
+                            if (immediateMediaUrls.isNotEmpty()) deleteSupabaseMediaUrls(immediateMediaUrls) else emptyList()
                         }
 
-                        try {
-                            val byIntId = awaitTask(colRef.whereEqualTo("reelIntId", reel.id).get())
-                            byIntId.documents.forEach { doc ->
-                                refsToDelete[doc.reference.path] = doc.reference
-                                mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                            }
-                        } catch (_: Exception) {}
+                        val explicitDocIds = (knownDocIds + listOfNotNull(
+                            reel.timestamp.takeIf { it > 0L }?.let { "reel_${safeOwner}_$it" },
+                            reel.timestamp.takeIf { it > 0L }?.let { "video_${safeOwner}_$it" },
+                            reel.id.toString().takeIf { it != "0" },
+                            reel.timestamp.takeIf { it > 0L }?.toString()
+                        )).distinct().filter { it.isNotBlank() }
 
+                        val directUrlQueries = listOf(reel.mediaUrl, targetFullUrl, reel.thumbnailUrl)
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() && !it.startsWith("/") && !it.startsWith("file:", ignoreCase = true) }
+                            .distinct()
                         val strIds = listOfNotNull(
                             reel.id.toString().takeIf { it != "0" },
                             reel.timestamp.takeIf { it > 0L }?.toString()
                         ).distinct()
-                        for (sid in strIds) {
-                            try {
-                                val byStrId = awaitTask(colRef.whereEqualTo("id", sid).get())
-                                byStrId.documents.forEach { doc ->
-                                    refsToDelete[doc.reference.path] = doc.reference
-                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                                }
-                            } catch (_: Exception) {}
-                        }
+                        val uidCandidates = listOfNotNull(
+                            auth.currentUser?.uid?.takeIf { it.isNotBlank() },
+                            reel.creatorUid.takeIf { it.isNotBlank() },
+                            resolveUploadUserId(safeOwner).takeIf { it.isNotBlank() }
+                        ).distinct()
 
-                        for (urlVariant in urlVariants) {
-                            for (field in listOf("mediaUrl", "videoUrl", "imageUrl", "thumbnailUrl")) {
-                                try {
-                                    val matches = awaitTask(colRef.whereEqualTo(field, urlVariant).get())
-                                    matches.documents.forEach { doc ->
-                                        refsToDelete[doc.reference.path] = doc.reference
-                                        mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
+                        val discoveryJobs = mutableListOf<kotlinx.coroutines.Deferred<List<DocumentSnapshot>>>()
+                        val ownerQueryJobs = mutableListOf<kotlinx.coroutines.Deferred<List<DocumentSnapshot>>>()
+
+                        for (collectionName in listOf("reels", "videos")) {
+                            val colRef = db.collection(collectionName)
+                            for (docId in explicitDocIds) {
+                                val candidatePath = "$collectionName/$docId"
+                                if (candidatePath != primaryRef?.path) {
+                                    discoveryJobs += async {
+                                        fetchExistingDocSnapshot(colRef.document(docId))?.let { listOf(it) } ?: emptyList()
                                     }
-                                } catch (_: Exception) {}
+                                }
+                            }
+                            discoveryJobs += async {
+                                try { awaitTask(colRef.whereEqualTo("reelIntId", reel.id).get()).documents } catch (_: Exception) { emptyList() }
+                            }
+                            for (sid in strIds) {
+                                discoveryJobs += async {
+                                    try { awaitTask(colRef.whereEqualTo("id", sid).get()).documents } catch (_: Exception) { emptyList() }
+                                }
+                            }
+                            for (url in directUrlQueries) {
+                                discoveryJobs += async {
+                                    try { awaitTask(colRef.whereEqualTo("mediaUrl", url).get()).documents } catch (_: Exception) { emptyList() }
+                                }
+                                discoveryJobs += async {
+                                    try { awaitTask(colRef.whereEqualTo("videoUrl", url).get()).documents } catch (_: Exception) { emptyList() }
+                                }
+                            }
+                            if (targetKey != null || reel.timestamp > 0L) {
+                                for (uid in uidCandidates) {
+                                    ownerQueryJobs += async {
+                                        try { awaitTask(colRef.whereEqualTo("userId", uid).get()).documents } catch (_: Exception) { emptyList() }
+                                    }
+                                    ownerQueryJobs += async {
+                                        try { awaitTask(colRef.whereEqualTo("creatorUid", uid).get()).documents } catch (_: Exception) { emptyList() }
+                                    }
+                                }
                             }
                         }
 
-                        if (targetKey != null || reel.timestamp > 0L) {
-                            val ownerDocs = mutableListOf<DocumentSnapshot>()
-                            for (uid in uidCandidates) {
-                                try {
-                                    ownerDocs.addAll(awaitTask(colRef.whereEqualTo("userId", uid).get()).documents)
-                                } catch (_: Exception) {}
-                                try {
-                                    ownerDocs.addAll(awaitTask(colRef.whereEqualTo("creatorUid", uid).get()).documents)
-                                } catch (_: Exception) {}
-                            }
-                            for (uname in usernameVariants) {
-                                try {
-                                    ownerDocs.addAll(awaitTask(colRef.whereEqualTo("username", uname).get()).documents)
-                                } catch (_: Exception) {}
-                                try {
-                                    ownerDocs.addAll(awaitTask(colRef.whereEqualTo("ownerUsername", uname).get()).documents)
-                                } catch (_: Exception) {}
+                        roomDeleteJob.await()
+                        val primaryOutcome = primaryDeleteJob?.await()
+                        if (primaryOutcome != null && !primaryOutcome.success && firestoreErrorMsg == null) {
+                            firestoreErrorMsg = primaryOutcome.permanentError
+                                ?: "Failed to delete Firestore document (${primaryRef.parent.id}/${primaryRef.id}). Please check your internet connection."
+                        }
+
+                        discoveryJobs.awaitAll().flatten()
+                            .distinctBy { it.reference.path }
+                            .forEach { doc ->
+                                if (doc.reference.path != primaryRef?.path) {
+                                    secondaryRefs[doc.reference.path] = doc.reference
+                                }
+                                discoveredExtraUrls.addAll(extractRemoteUrlsFromDoc(doc))
                             }
 
-                            ownerDocs.distinctBy { it.reference.path }.forEach { doc ->
+                        ownerQueryJobs.awaitAll().flatten()
+                            .distinctBy { it.reference.path }
+                            .forEach { doc ->
                                 val docUrl = doc.getString("mediaUrl") ?: doc.getString("videoUrl") ?: doc.getString("imageUrl") ?: ""
                                 val docFullUrl = com.example.data.CdnConfig.getFullMediaUrl(docUrl)
                                 val docTs = doc.getLong("timestamp") ?: 0L
@@ -5589,19 +5690,33 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                                     (reel.timestamp > 0L && docTs == reel.timestamp) ||
                                     (docIntId != null && docIntId == reel.id)
                                 ) {
-                                    refsToDelete[doc.reference.path] = doc.reference
-                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
+                                    if (doc.reference.path != primaryRef?.path) {
+                                        secondaryRefs[doc.reference.path] = doc.reference
+                                    }
+                                    discoveredExtraUrls.addAll(extractRemoteUrlsFromDoc(doc))
                                 }
                             }
-                        }
-                    }
 
-                    for (ref in refsToDelete.values) {
-                        val outcome = deleteFirestoreDocRefDetailed(ref)
-                        if (!outcome.success && firestoreErrorMsg == null) {
-                            firestoreErrorMsg = outcome.permanentError
-                                ?: "Failed to delete Firestore document (${ref.parent.id}/${ref.id}). Please check your internet connection."
+                        val remainingUrls = discoveredExtraUrls
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() && it !in immediateMediaUrls }
+                            .distinct()
+                        remainingUrls.forEach { markUrlDeleted(it) }
+
+                        val secondaryDeleteJobs = secondaryRefs.values.map { ref ->
+                            async { ref to deleteFirestoreDocRefDetailed(ref) }
                         }
+                        val extraStorageJob = async {
+                            if (remainingUrls.isNotEmpty()) deleteSupabaseMediaUrls(remainingUrls) else emptyList()
+                        }
+
+                        for ((ref, outcome) in secondaryDeleteJobs.awaitAll()) {
+                            if (!outcome.success && firestoreErrorMsg == null) {
+                                firestoreErrorMsg = outcome.permanentError
+                                    ?: "Failed to delete Firestore document (${ref.parent.id}/${ref.id}). Please check your internet connection."
+                            }
+                        }
+                        supabaseResults = immediateStorageJob.await() + extraStorageJob.await()
                     }
                 } catch (e: Exception) {
                     android.util.Log.w("YouSnapViewModel", "Firestore reel delete notice: ${e.message}")
@@ -5611,9 +5726,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            // 3. Delete video + remote thumbnail from Supabase Storage (queues transient errors for retry)
-            mediaUrlsToDelete.forEach { markUrlDeleted(it) }
-            val supabaseResults = deleteSupabaseMediaUrls(mediaUrlsToDelete)
             val supabaseErrorMsg = supabaseResults.firstOrNull { !it.isSuccess }?.let { failed ->
                 failed.errorMessage?.takeIf { it.isNotBlank() }
                     ?: "Supabase Storage delete failed (HTTP ${failed.responseCode})"
@@ -6851,17 +6963,22 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
             saveStoriesToPrefs()
             recalculateCreatorStats()
 
-            // 2. Discover & delete only this owner's documents from Firestore "stories" collection
-            val mediaUrlsToDelete = storiesToDelete
+            // 2. Immediately delete known story doc(s) & Storage media in parallel, while sweeping older duplicates concurrently
+            val immediateMediaUrls = storiesToDelete
                 .flatMap { listOf(it.mediaUrl, it.mediaUrl360p) }
                 .filter { it.isNotBlank() }
                 .distinct()
-                .toMutableList()
-            var firestoreErrorMsg: String? = null
+            val primaryDocIds = (
+                listOfNotNull(cleanStoryDocId.takeIf { it.isNotBlank() }) +
+                    storiesToDelete.mapNotNull { it.firestoreDocId.takeIf { d -> d.isNotBlank() } }
+                ).distinct()
+            primaryDocIds.forEach { savePendingFirestoreDelete("stories", it) }
 
-            withContext(Dispatchers.IO) {
+            var firestoreErrorMsg: String? = null
+            var supabaseResults: List<DeleteResult> = emptyList()
+
+            withContext(Dispatchers.IO + NonCancellable) {
                 try {
-                    val refsToDelete = linkedMapOf<String, DocumentReference>()
                     fun belongsToCaller(snap: DocumentSnapshot): Boolean {
                         val docOwnerUid = snap.getString("userId")?.takeIf { it.isNotBlank() }
                             ?: snap.getString("creatorUid")?.takeIf { it.isNotBlank() }
@@ -6876,60 +6993,92 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
 
-                    val explicitDocIds = (
-                        listOfNotNull(
-                            cleanStoryDocId.takeIf { it.isNotBlank() },
+                    val primaryRefs = primaryDocIds.map { db.collection("stories").document(it) }
+                    val primaryPaths = primaryRefs.map { it.path }.toSet()
+                    val discoveredExtraUrls = mutableListOf<String>()
+                    val secondaryRefs = linkedMapOf<String, DocumentReference>()
+
+                    coroutineScope {
+                        val primaryDeleteJobs = primaryRefs.map { ref ->
+                            async { ref to deleteFirestoreDocRefDetailed(ref) }
+                        }
+                        val immediateStorageJob = async {
+                            if (immediateMediaUrls.isNotEmpty()) deleteSupabaseMediaUrls(immediateMediaUrls) else emptyList()
+                        }
+
+                        val explicitDocIds = listOfNotNull(
                             myUid.takeIf { it.isNotBlank() }?.let { storyDocIdForUid(it) },
                             trimmedUsername.takeIf { it.isNotBlank() },
                             trimmedUsername.lowercase().takeIf { it.isNotBlank() },
                             safeOwner.takeIf { it.isNotBlank() }
-                        ) + storiesToDelete.map { it.firestoreDocId }
-                        )
-                        .map { it.trim() }
-                        .filter { it.isNotBlank() }
-                        .distinct()
+                        ).map { it.trim() }.filter { it.isNotBlank() && it !in primaryDocIds }.distinct()
 
-                    for (docId in explicitDocIds) {
-                        val ref = db.collection("stories").document(docId)
-                        val snap = fetchExistingDocSnapshot(ref)
-                        if (snap != null && belongsToCaller(snap)) {
-                            refsToDelete[ref.path] = ref
-                            mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(snap))
-                        }
-                    }
-
-                    val uidCandidates = buildList {
-                        auth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let { add(it) }
-                        if (myUid.isNotBlank()) add(myUid)
-                        if (resolvedOwnerUid.isNotBlank() && resolvedOwnerUid == myUid) add(resolvedOwnerUid)
-                    }.distinct()
-                    for (uid in uidCandidates) {
-                        try {
-                            val byUserId = awaitTask(db.collection("stories").whereEqualTo("userId", uid).get())
-                            byUserId.documents.forEach { doc ->
-                                if (belongsToCaller(doc)) {
-                                    refsToDelete[doc.reference.path] = doc.reference
-                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                                }
+                        val explicitJobs = explicitDocIds.map { docId ->
+                            async {
+                                val ref = db.collection("stories").document(docId)
+                                val snap = fetchExistingDocSnapshot(ref)
+                                if (snap != null && belongsToCaller(snap)) listOf(snap) else emptyList()
                             }
-                        } catch (_: Exception) {}
-                        try {
-                            val byCreatorUid = awaitTask(db.collection("stories").whereEqualTo("creatorUid", uid).get())
-                            byCreatorUid.documents.forEach { doc ->
-                                if (belongsToCaller(doc)) {
-                                    refsToDelete[doc.reference.path] = doc.reference
-                                    mediaUrlsToDelete.addAll(extractRemoteUrlsFromDoc(doc))
-                                }
-                            }
-                        } catch (_: Exception) {}
-                    }
-
-                    for (ref in refsToDelete.values) {
-                        val outcome = deleteFirestoreDocRefDetailed(ref)
-                        if (!outcome.success && firestoreErrorMsg == null) {
-                            firestoreErrorMsg = outcome.permanentError
-                                ?: "Failed to delete Firestore story (${ref.id}). Please check your internet connection."
                         }
+
+                        val uidCandidates = buildList {
+                            auth.currentUser?.uid?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            if (myUid.isNotBlank()) add(myUid)
+                            if (resolvedOwnerUid.isNotBlank() && resolvedOwnerUid == myUid) add(resolvedOwnerUid)
+                        }.distinct()
+                        val uidQueryJobs = uidCandidates.flatMap { uid ->
+                            listOf(
+                                async {
+                                    try {
+                                        awaitTask(db.collection("stories").whereEqualTo("userId", uid).get())
+                                            .documents.filter(::belongsToCaller)
+                                    } catch (_: Exception) { emptyList() }
+                                },
+                                async {
+                                    try {
+                                        awaitTask(db.collection("stories").whereEqualTo("creatorUid", uid).get())
+                                            .documents.filter(::belongsToCaller)
+                                    } catch (_: Exception) { emptyList() }
+                                }
+                            )
+                        }
+
+                        for ((ref, outcome) in primaryDeleteJobs.awaitAll()) {
+                            if (!outcome.success && firestoreErrorMsg == null) {
+                                firestoreErrorMsg = outcome.permanentError
+                                    ?: "Failed to delete Firestore story (${ref.id}). Please check your internet connection."
+                            }
+                        }
+
+                        (explicitJobs.awaitAll().flatten() + uidQueryJobs.awaitAll().flatten())
+                            .distinctBy { it.reference.path }
+                            .forEach { doc ->
+                                if (doc.reference.path !in primaryPaths) {
+                                    secondaryRefs[doc.reference.path] = doc.reference
+                                }
+                                discoveredExtraUrls.addAll(extractRemoteUrlsFromDoc(doc))
+                            }
+
+                        val remainingUrls = discoveredExtraUrls
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() && it !in immediateMediaUrls }
+                            .distinct()
+                        remainingUrls.forEach { markUrlDeleted(it) }
+
+                        val secondaryDeleteJobs = secondaryRefs.values.map { ref ->
+                            async { ref to deleteFirestoreDocRefDetailed(ref) }
+                        }
+                        val extraStorageJob = async {
+                            if (remainingUrls.isNotEmpty()) deleteSupabaseMediaUrls(remainingUrls) else emptyList()
+                        }
+
+                        for ((ref, outcome) in secondaryDeleteJobs.awaitAll()) {
+                            if (!outcome.success && firestoreErrorMsg == null) {
+                                firestoreErrorMsg = outcome.permanentError
+                                    ?: "Failed to delete Firestore story (${ref.id}). Please check your internet connection."
+                            }
+                        }
+                        supabaseResults = immediateStorageJob.await() + extraStorageJob.await()
                     }
                 } catch (e: Exception) {
                     android.util.Log.w("YouSnapViewModel", "Firestore story delete notice: ${e.message}")
@@ -6939,9 +7088,6 @@ class YouSnapViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            // 3. Delete all story media files from Supabase Storage (queues transient errors for retry)
-            mediaUrlsToDelete.forEach { markUrlDeleted(it) }
-            val supabaseResults = deleteSupabaseMediaUrls(mediaUrlsToDelete)
             val supabaseErrorMsg = supabaseResults.firstOrNull { !it.isSuccess }?.let { failed ->
                 failed.errorMessage?.takeIf { it.isNotBlank() }
                     ?: "Supabase Storage delete failed (HTTP ${failed.responseCode})"
